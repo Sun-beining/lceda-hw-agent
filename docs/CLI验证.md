@@ -72,3 +72,33 @@ $ lceda-pro invoke --session <id> --code "return await eda.dmt_Project.getCurren
 | PowerShell 抓不到 stdout | `$x = & lceda-pro --help` 为空 | 用管道 `\| Out-String` 或 `Start-Process -Wait -RedirectStandardOutput` |
 | 旧安装无 CLI | `Cannot find module 'D:\lceda-pro\doctor'` | V3.2 的 exe 只是 Electron 壳，**CLI 从 V4 才有** |
 | 安装器忽略 `/DIR` | 指定 `D:\lceda-pro-v4`，实际**就地升级**了 `D:\lceda-pro` | 客户端有既存安装时会原地升级，无法并存（如需并存要手工复制目录） |
+
+---
+
+## 6. 官方 CLI Skill（报名前必做）
+
+赛事要求"先安装并使用嘉立创EDA CLI Skill"。本项目已在 **~/.workbuddy/skills/easyeda-cli** 装好
+（仓库 `easyeda/easyeda-cli-skill`，Apache-2.0），并用其自带检测脚本自证：
+
+```
+$ bash ~/.workbuddy/skills/easyeda-cli/scripts/detect-easyeda-cli.sh --text
+EasyEDA Pro CLI detection
+OS: windows (x64)
+Found 1 installation(s)
+
+  edition    : lceda-pro (mainland)
+  installDir : C:/Users/<user>/.local/bin
+  executable : C:/Users/<user>/.local/bin/lceda-pro
+  version    : 4.1.123.e61f456f
+  on PATH    : true
+  CLI usable : true
+  source     : path
+```
+
+**为什么要 shim**：客户端装在 `D://lceda-pro`（非标准路径），检测脚本只认
+PATH / Program Files / `%LOCALAPPDATA%\Programs`。所以在 `~/.local/bin` 放了一个
+POSIX 入口（bash 脚本 exec 真正的 exe）+ 一个 Windows 用的 `.cmd`，
+让 `lceda-pro` 能像标准安装一样被解析。
+
+**版本要求核对**（skill README）：CLI 需 v4.1.70+，Source API 需 4.1.83+，
+落盘等待需 4.1.106+，画布一致性等待需 4.1.118+ ⇒ 本机 **4.1.123 全部满足**。
