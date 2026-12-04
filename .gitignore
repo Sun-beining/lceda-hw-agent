@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# 输出与临时
+out/
+tmp/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
