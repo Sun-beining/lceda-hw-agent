@@ -87,3 +87,49 @@ lceda-pro invoke --session <id> --code-file step3_place.js
 lceda-pro activate                         # 把窗口调出来看
 lceda-pro session close --session <id>
 ```
+
+---
+
+## 6. 切到半离线后的重做（2026-12-04 15:47）
+
+**为什么重做**：切模式后，之前那个工程是**云端**的，本地工作区看不到它 —— 这是模式隔离，
+不是丢数据。既然赛事要 `.eprj3`，正好借这次重建成**本地文件夹工程**。
+
+```
+mode query  → {"mode":"HALF_OFFLINE"}
+createProject(..., fileFormat 默认为 EPRJ3) → 落在 D://lceda-pro//projects//Forge_555_<stamp>//
+```
+
+**落盘结构（这是 `.eprj3` 的真身）**
+
+```
+Forge_555_1796370435595/
+├── forge_555_1796370435595.eprj3      ← 工程索引（534B JSON：boards/format:"folder"）
+├── eprj3-intro.md                     ← 官方自带：格式说明（.eprj3 = 文件夹化、Git 友好）
+├── sch/Schematic1_1/
+│   ├── p1.esch2                       ← 450KB，行式 JSON：{"type":...}||{...}|
+│   └── schematic1_1.ecfg              ← 该原理图的设计规则
+├── pcb/pcb1.epcb2
+└── panel/panel1.epan2
+```
+
+> **关键认知**：`.eprj3` 不是单个数据库文件，而是**一堆可读 JSON 的目录**，
+> 所以"读工程/改工程/版本管理"三件事天然成立 —— 这正是本项目选择它做底座的理由。
+
+**这一轮结果**
+
+| 动作 | 结果 |
+|---|---|
+| 建本地工程 | `Forge_555_1796370435595` |
+| 清理重复原理图 | 删掉空的 `Schematic1`，保留有页的 `Schematic1_1` |
+| 放器件 | **12/12 全部成功**（`step4_place_local.js`）|
+| 可见窗口 | `open --path ...\forge_555_....eprj3` → 已在你屏幕上打开 |
+| 入库 | 整个工程复制到 `cases/case1_555/project/`（459KB）|
+
+**新坑**
+
+| 坑 | 现象 | 解法 |
+|---|---|---|
+| 云端工程与本地工程互不可见 | 切模式后"没看到项目" | **不是丢**：online 的工程在云端，half-offline 只看本地。要本地就先建本地工程 |
+| `createProject` 在同一工程里可能留下多个原理图 | `Schematic1` 与 `Schematic1_1` 并存，空的在前 | `dmt_Schematic.deleteSchematic()` 删空的，再用有页的那个 |
+| `.eprj3` 索引文件名会被小写化 | 目录 `Forge_555_...`，索引文件 `forge_555_....eprj3` | 不要按目录名硬拼文件名，用 `os.listdir` 找 `*.eprj3` |
