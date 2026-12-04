@@ -45,16 +45,27 @@
 
 ## 快速开始
 
-> 待实现。目标形态：
+> `lceda-pro` 从 **V4.1 起内置 CLI**（V3.2 的 exe 只是 Electron 壳，没有 CLI）。
+> 下面第 1、2 步已在 4.1.123 上实测通过，输出见 [`docs/CLI验证.md`](docs/CLI验证.md)。
 
 ```bash
-# 1. 安装并登录嘉立创EDA专业版 V4（CLI 内置）
+# 1. 自检（返回 {"ok":true,...} 即可）
 lceda-pro doctor
 
-# 2. 打开一个 .eprj3 工程
-lceda-pro open --path ./cases/case1/demo.eprj3
+# 2. 打开工程并拿到会话（.eprj3 与编辑器双向同步）
+lceda-pro open --path ./cases/case1/demo.eprj3 --headless true
+lceda-pro session list
 
-# 3. 让 agent 出叠层与阻抗方案
+# 3. 读真实工程数据（只读，先证明接得上）
+lceda-pro invoke --session <id> --code "return await eda.dmt_Project.getCurrentProjectInfo()"
+
+# 4. 查 .eprj3 格式定义（写解析器前必做）
+lceda-pro doc format
+```
+
+分析命令尚在开发中（当前状态见验收表）：
+
+```bash
 python -m stackup_copilot analyze --project ./cases/case1/demo.eprj3 --targets USB_DP,USB_DM
 ```
 
