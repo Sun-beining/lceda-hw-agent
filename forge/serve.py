@@ -86,9 +86,17 @@ def _stage(name: str, t0: float, **extra) -> Dict:
 
 # ───────────────────────────── LLM ─────────────────────────────
 
+LAST_USAGE: Dict[str, Any] = {}
+
+
+# ★ 官方文档（api-docs.deepseek.com/quick_start/pricing）：deepseek-chat /
+#   deepseek-reasoner 已于 2026-07-24 退役，请求会被路由到 V4.1-Flash。
+#   所以这里只列真实存在的两个名字，避免"选了 R1 其实还是 Flash"这种假选项。
 MODELS = [
-    {"id": "deepseek-chat", "label": "DeepSeek Chat · 快", "role": "指导/组织"},
-    {"id": "deepseek-reasoner", "label": "DeepSeek R1 · 想得久", "role": "指导/组织"},
+    {"id": "deepseek-flash", "label": "DeepSeek V4.1-Flash · 快/便宜", "role": "指导/组织",
+     "price_cny": {"in": 1.0, "out": 2.0}},
+    {"id": "deepseek-v4-pro", "label": "DeepSeek V4-Pro · 更强/贵 3 倍", "role": "指导/组织",
+     "price_cny": {"in": 3.0, "out": 6.0}},
 ]
 
 
@@ -98,7 +106,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "") -> tuple:
     if not key:
         return "", "", "NO_KEY"
     body = json.dumps({
-        "model": model or "deepseek-chat",
+        "model": model or "deepseek-flash",
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
         "temperature": 0.2,
@@ -110,7 +118,12 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "") -> tuple:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8"))
-        return d["choices"][0]["message"]["content"], d.get("model", "deepseek-chat"), ""
+        u = d.get("usage") or {}
+        LAST_USAGE.update({"prompt_tokens": u.get("prompt_tokens"),
+                           "completion_tokens": u.get("completion_tokens"),
+                           "total_tokens": u.get("total_tokens"),
+                           "model": d.get("model", "deepseek-flash")})
+        return d["choices"][0]["message"]["content"], d.get("model", "deepseek-flash"), ""
     except urllib.error.HTTPError as e:
         return "", "", "HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))
     except Exception as e:                                    # noqa: BLE001
@@ -152,7 +165,7 @@ def clarify(message: str, model: str = "") -> Dict:
     并且在返回里明确标 fallback=True —— 不让"模板"冒充"理解"。
     """
     t0 = time.time()
-    md, used, err = _llm(CLARIFY_SYSTEM, "需求：%s" % message, timeout=90, model=model)
+    md, used, err = _llm(CLARIFY_SYSTEM, "需求：%s" % message, timeout=240, model=model)
     if err:
         return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
                 "fallback": True, "llm_error": err, "model": "",
@@ -166,7 +179,7 @@ def clarify(message: str, model: str = "") -> Dict:
     if not ok:
         # 一次修补：要求只输出 JSON
         md2, _, err2 = _llm(CLARIFY_SYSTEM + "\n上次输出不是合法 JSON，请只输出 JSON 对象。",
-                            "需求：%s" % message, timeout=90, model=model)
+                            "需求：%s" % message, timeout=240, model=model)
         d2 = _parse_json_loose(md2)
         qs2 = (d2 or {}).get("questions") or []
         if isinstance(qs2, list) and 2 <= len(qs2) <= 8:
@@ -188,7 +201,8 @@ def clarify(message: str, model: str = "") -> Dict:
             "gate": "",
         })
     return {"kind": "ask", "questions": out, "dynamic": True, "fallback": False,
-            "model": used, "elapsed_ms": int((time.time() - t0) * 1000)}
+            "model": used, "usage": dict(LAST_USAGE),
+            "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
 def _slot_fallback(message: str) -> List[Dict]:
@@ -262,7 +276,8 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
                 "thinking": False}
 
     t = time.time()
-    md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries), model=model)
+    md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries),
+                         timeout=300, model=model)
     stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
                          t, model=used or "-", error=err or ""))
 
@@ -285,7 +300,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
                 md, c = md2, c2
     stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
 
-    return {"kind": "doc", "md": md, "model": used,
+    return {"kind": "doc", "md": md, "model": used, "usage": dict(LAST_USAGE),
             "cite": c.detail(), "stages": stages,
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
