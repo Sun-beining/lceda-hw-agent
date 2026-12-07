@@ -107,6 +107,33 @@
   .box.on{background:var(--accent);border-color:var(--accent);position:relative}
   .box.on:after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid #fff;
                 border-width:0 2px 2px 0;transform:rotate(45deg)}
+
+  /* 规格表 */
+  table.spec{width:100%;border-collapse:collapse;margin:10px 0 12px;font-size:12.5px}
+  table.spec th{text-align:left;font-weight:600;color:var(--ink-2);background:#f4f9f9;
+                border-bottom:1px solid var(--line);padding:7px 9px}
+  table.spec td{border-bottom:1px solid var(--line);padding:7px 9px;vertical-align:top}
+  table.spec td.ok{color:#0a6f66}
+  table.spec td.no{color:var(--warn)}
+  .tag{display:inline-block;font-size:11px;color:var(--accent-ink);background:var(--accent-2);
+       border:1px solid #cfeae5;border-radius:5px;padding:0 5px;margin-left:4px}
+
+  /* 追问卡片 */
+  .ask{border:1px solid #d8ece8;background:#f7fcfb;border-radius:12px;padding:12px 14px;margin-top:4px}
+  .ask-h{font-size:13px;margin-bottom:10px}
+  .q{padding:8px 0;border-top:1px dashed #dceceb}
+  .q:first-of-type{border-top:0}
+  .q-t{font-size:13px;font-weight:600;color:var(--ink)}
+  .q-w{font-size:12px;color:var(--muted);margin:2px 0 7px}
+  .opts{display:flex;flex-wrap:wrap;gap:7px}
+  .opt{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line-strong);
+       background:#fff;border-radius:999px;padding:5px 11px;font-size:12.5px;cursor:pointer;transition:.15s}
+  .opt:hover{border-color:var(--accent)}
+  .opt input{accent-color:var(--accent);margin:0}
+  .opt:has(input:checked){border-color:var(--accent);background:var(--accent-2);color:var(--accent-ink)}
+  .ask-f{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .ask-f .send{padding:8px 14px;font-size:13px}
+  .ask-f .ghost{font-size:12.5px}
   .reveal{animation:rise .28s ease both}
   @keyframes rise{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
   .typing{display:inline-flex;gap:4px;align-items:center;color:var(--muted);font-size:12.5px}
@@ -329,6 +356,89 @@ const KB = {
   }
 };
 
+/* ══════════════════════════════════════════════════════════════
+   S1 · 需求追问（移植旧框架 01_requirement 的思路）
+   旧框架的判据是「每条需求必须可测」：有数字+单位，或存在性表述。
+   这里做同一件事的入口——**缺关键参数就先问，不许猜**。
+   ══════════════════════════════════════════════════════════════ */
+const SLOTS = [
+  { k: "layers", name: "层数", q: "这块板做几层？",
+    opts: ["2 层（成本优先）", "4 层（能控阻抗 + 完整地平面）", "还没定"],
+    why: "层数直接决定能不能做受控阻抗、有没有完整参考面",
+    gate: "G-S5-01" },
+  { k: "current", name: "最大电流", q: "最大工作电流大概多少？",
+    opts: ["< 300mA", "300mA ~ 1A", "1A ~ 2A", "> 2A"],
+    why: "决定走线宽度、连接器额定、电源方案（LDO 还是 Buck）",
+    gate: "G-S4-01" },
+  { k: "supply", name: "供电来源", q: "电从哪来？",
+    opts: ["Type-C", "DC 适配器", "锂电池", "其它/未定"],
+    why: "决定输入保护、CC 下拉、防反接",
+    gate: "G-S3-04" },
+  { k: "size", name: "板框尺寸", q: "板框大概多大？",
+    opts: ["< 20×20mm", "20~50mm 见方", "> 50mm", "还没定"],
+    why: "决定布局分区与器件密度",
+    gate: "" },
+  { k: "hs", name: "高速信号", q: "有没有要控阻抗的高速信号？",
+    opts: ["没有（GPIO/I²C/按键）", "有 USB 2.0", "有其它差分/射频"],
+    why: "决定是否要叠层 + 阻抗计算（这正是本项目专精的那块）",
+    gate: "G-S5-02" }
+];
+
+/* 从需求文本里能直接读出的槽位 —— 读出来的就不再问 */
+function knownFrom(req) {
+  const s = req.toLowerCase();
+  const out = {};
+  const mCur = req.match(/(\d+(?:\.\d+)?)\s*(m?A)\b/i);
+  if (mCur) out.current = mCur[1] + mCur[2].toUpperCase();
+  const mLay = req.match(/(\d)\s*层/);
+  if (mLay) out.layers = mLay[1] + " 层";
+  if (/type-?c/i.test(req)) out.supply = "Type-C";
+  else if (/锂电|电池/.test(req)) out.supply = "锂电池";
+  else if (/适配器|dc\s*\d|直流输入/.test(req)) out.supply = "DC 适配器";
+  if (/没有.*(高速|差分|射频)|低速/.test(req)) out.hs = "没有（GPIO/I²C/按键）";
+  else if (/usb\s*转|usb2|usb\s*数据/i.test(req)) out.hs = "有 USB 2.0";
+  const mSize = req.match(/(\d+)\s*[×x*]\s*(\d+)\s*mm/);
+  if (mSize) out.size = mSize[1] + "×" + mSize[2] + "mm";
+  return out;
+}
+
+function missingSlots(req, slots) {
+  const known = Object.assign(knownFrom(req), slots || {});
+  return SLOTS.filter(s => {
+    const v = known[s.k];
+    return !v || /未定|还没定|不知道/.test(v);
+  });
+}
+
+/* 可测性判定：搬旧框架 check_requirement 的思路（有数字+单位，或存在性） */
+const UNIT_RE = /\d+(\.\d+)?\s*(mm|cm|mil|inch|v|mv|a|ma|ua|w|mw|ω|kω|hz|khz|mhz|°c|%|层|pin|个|颗)/i;
+function evaluateSpec(v) {
+  if (!v) return { ok: false, why: "未回答" };
+  if (/未定|还没定|不知道/.test(v)) return { ok: false, why: "尚未确定 —— 结论只能给方向，不给数字" };
+  if (UNIT_RE.test(v)) return { ok: true, why: "有数字+单位，可判" };
+  return { ok: true, why: "存在性表述（有/没有可判）" };
+}
+
+function askHtml(missing) {
+  const qs = missing.map((s, i) => `
+    <div class="q" data-k="${s.k}">
+      <div class="q-t">${i + 1}. ${s.name} —— ${s.q}</div>
+      <div class="q-w">为什么问：${s.why}${s.gate ? `　<span class="tag">${s.gate}</span>` : ""}</div>
+      <div class="opts">
+        ${s.opts.map(o => `<label class="opt"><input type="radio" name="${s.k}" value="${o}"><span>${o}</span></label>`).join("")}
+      </div>
+    </div>`).join("");
+  return `
+    <div class="ask">
+      <div class="ask-h">先确认 <b>${missing.length}</b> 个参数 —— <span style="color:var(--muted);font-weight:400">每个都会改变结论，缺了就只能是「方向」</span></div>
+      ${qs}
+      <div class="ask-f">
+        <button class="send" id="askOk">确认并生成</button>
+        <button class="ghost" id="askSkip">这些先跳过（结论会标不确定）</button>
+      </div>
+    </div>`;
+}
+
 /* ── 关键词 → 模块 ── */
 const RULES = [
   [/(type-?c|usb-?c|充电|供电口)/i, "usbc"],
@@ -351,17 +461,38 @@ function detect(req) {
 }
 
 /* ── 生成文档模型 ── */
-function buildDoc(req) {
+function buildDoc(req, slots) {
+  slots = slots || {};
   const mods = detect(req);
   const sections = [];
+  const known = Object.assign(knownFrom(req), slots);
+  const unanswered = SLOTS.filter(s => !known[s.k] || /未定|还没定|不知道/.test(known[s.k]));
+  const specs = SLOTS.map(s => {
+    const v = known[s.k] || "";
+    const ev = evaluateSpec(v);
+    return { name: s.name, value: v || "未提供", ok: ev.ok, why: ev.why, gate: s.gate };
+  });
 
   sections.push({
-    kind: "sch", h: "一、需求解读与设计约束",
+    kind: "sch", h: "一、需求与规格",
     html: `
       <p>你的描述：<b>${esc(req)}</b></p>
-      <p>我从里面读出的模块：<b>${mods.map(k => KB[k].title).join(" · ")}</b></p>
-      <div class="callout">下面每条建议都对应「检查表」里的一个可勾选项。
-      如果某个参数我无法从描述里确定（例如电流、层数、板框），会在最后一节列出来 —— <b>不猜</b>。</div>`
+      <p>读出的模块：<b>${mods.map(k => KB[k].title).join(" · ")}</b></p>
+      <table class="spec">
+        <thead><tr><th>参数</th><th>取值</th><th>可测性（能不能判通过/不通过）</th><th>判据</th></tr></thead>
+        <tbody>
+        ${specs.map(s => `<tr>
+          <td>${s.name}</td>
+          <td>${esc(s.value)}</td>
+          <td class="${s.ok ? "ok" : "no"}">${s.ok ? "可判" : "不可判"} · ${s.why}</td>
+          <td>${s.gate || "—"}</td></tr>`).join("")}
+        </tbody>
+      </table>
+      <div class="callout${unanswered.length ? " warn" : ""}">
+        ${unanswered.length
+          ? `还有 <b>${unanswered.length}</b> 个参数没定：${unanswered.map(s => s.name).join("、")} —— 涉及这些的建议只给方向，不给数字。`
+          : "关键参数已齐，下面的建议可以直接落到具体数值。"}
+      </div>`
   });
 
   let idx = 2;
@@ -450,18 +581,19 @@ function buildDoc(req) {
 
   // 不确定项（诚实）
   sections.push({
-    kind: "sch", h: "五、需要你确认的参数（我不猜）",
-    html: `<ul>
-      <li>供电电压与最大电流：决定线宽、连接器选型、LDO/DC-DC 方案。</li>
-      <li>板框尺寸与安装孔：决定布局分区与器件密度。</li>
-      <li>层数预算（2 / 4 层）：直接决定能否做受控阻抗与完整地平面。</li>
-      <li>工作环境温度与散热条件：决定功率器件的降额。</li>
-    </ul>
-    <div class="callout warn">以上任一项没定，我就只能给「方向」不能给「数字」。
-    这也是本项目的原则：<b>宁可报不确定，也不给一个看起来很像真的结论</b>。</div>`
+    kind: "sch", h: unanswered.length ? "五、还没确认的参数（我不猜）" : "五、这份文件不包含什么（诚实清单）",
+    html: unanswered.length
+      ? `<ul>${unanswered.map(s => `<li><b>${s.name}</b> —— ${s.why}${s.gate ? `　<span class="tag">${s.gate}</span>` : ""}</li>`).join("")}</ul>
+         <div class="callout warn">这些没定，我就只能给「方向」不能给「数字」。
+         原则：<b>宁可报不确定，也不给一个看起来很像真的结论</b>。</div>`
+      : `<ul>
+          <li>本文件是<b>设计指导</b>，不是最终电路：具体型号要按立创库存复核。</li>
+          <li>阻抗数值需在叠层确定后用场求解器复核，解析式只作初值。</li>
+          <li>ERC / DRC 尚未执行 —— 那是原理图、PCB 画完之后的事。</li>
+        </ul>`
   });
 
-  return { req, mods, sections };
+  return { req, mods, sections, slots: known, unanswered };
 }
 
 /* ── 工具函数 ── */
@@ -533,20 +665,51 @@ function addMsg(who, html) {
 
 function generate(req) {
   addMsg("me", esc(req));
-  const t = addMsg("forge", `<span class="typing"><i></i><i></i><i></i> 正在拆需求、匹配规则库…</span>`);
+  const t = addMsg("forge", `<span class="typing"><i></i><i></i><i></i> 正在读需求（S1：先看缺什么）…</span>`);
   send.disabled = true;
 
   setTimeout(() => {
-    const model = buildDoc(req);
-    CURRENT = model;
+    const missing = missingSlots(req, {});
+    send.disabled = false;
+    const bubble = t.querySelector(".bubble");
+    if (missing.length) {
+      bubble.innerHTML =
+        `<p>需求里有 <b>${missing.length}</b> 个关键参数没提到 —— 先说清这几个，我再出文件。</p>` + askHtml(missing);
+      bubble.querySelector("#askOk").onclick = () => {
+        const slots = {};
+        missing.forEach(s => {
+          const picked = bubble.querySelector('input[name="' + s.k + '"]:checked');
+          if (picked) slots[s.k] = picked.value;
+        });
+        bubble.querySelector(".ask").remove();
+        finish(req, slots);
+      };
+      bubble.querySelector("#askSkip").onclick = () => {
+        bubble.querySelector(".ask").remove();
+        finish(req, {});
+      };
+    } else {
+      bubble.innerHTML = `<p>关键参数都齐了，直接出文件。</p>`;
+      finish(req, {});
+    }
+  }, 420);
+}
+
+function finish(req, slots) {
+  const model = buildDoc(req, slots);
+  CURRENT = model;
+  const t = addMsg("forge", `<span class="typing"><i></i><i></i><i></i> 正在组稿…</span>`);
+  setTimeout(() => {
+    const left = (model.unanswered || []).length;
     t.querySelector(".bubble").innerHTML =
-      `<p>已生成：<b>${model.mods.length}</b> 个模块，<b>${model.sections.length}</b> 节内容。</p>
+      `<p>已生成：<b>${model.mods.length}</b> 个模块 · <b>${model.sections.length}</b> 节` +
+      (left ? `　<span style="color:var(--warn)">${left} 项待确认</span>`
+            : `　<span style="color:var(--accent-ink)">参数齐全</span>`) + `</p>
        <p class="hint">右侧可切「原理图 / PCB Layout / 检查表」，也能下载 .md。</p>`;
     renderDoc(model);
-    send.disabled = false;
     input.value = "";
     input.style.height = "auto";
-  }, 520);
+  }, 380);
 }
 
 send.onclick = () => { const v = input.value.trim(); if (v) generate(v); };
