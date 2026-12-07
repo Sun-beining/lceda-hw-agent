@@ -91,6 +91,19 @@ python -m forge run --requirement "一块锂电池供电的 555 呼吸灯板，T
 
 ---
 
+## 骨架已就位（v0.1）
+
+```bash
+python -m forge check                       # 体检：工具注册表 + 判据 + 审计（exit 0/1）
+python -m forge probe                       # 探针：客户端/CLI 是否可用
+python -m forge run --case case1_555        # 脏上下文：判据应拦住（exit 1）
+python -m forge run --case case1_555 --clean # 干净上下文：应全绿（exit 0）
+```
+
+架构与取舍见 [`docs/架构_骨架_v0.1.md`](docs/架构_骨架_v0.1.md)。
+
+---
+
 ## 目录结构
 
 ```
