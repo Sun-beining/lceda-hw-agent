@@ -91,6 +91,22 @@ python -m forge run --requirement "一块锂电池供电的 555 呼吸灯板，T
 
 ---
 
+## 四模型架构（指导 / 执行 / 检查 / 优化）
+
+完整设计见 [`docs/系统设计_四模型架构.md`](docs/系统设计_四模型架构.md)：职责边界、协作流程、
+四类产物（TaskSpec / Artifacts+Trace / Verdict / ToolProposal·Lesson·判据增量）、
+检查模型 10 类检查项、以及"谁检查检查者"。
+
+已落地的第一条闸门是 **C5 复用检查**（开工前查"是否重复造轮子"）：
+
+```bash
+python -m forge reuse "算一下微带线阻抗"        # → REUSE（命中已有计算器）
+python -m forge reuse "写一个 3D 外壳渲染器"    # → BUILD → 不许开工（要 --reason）
+python -m forge reuse "写一个 3D 外壳渲染器" --reason "查过 calc/kb/官方skill/旧资产，无现成方案，必须自研"
+```
+
+---
+
 ## 界面（v0.2）：原理图设计助手
 
 打开 `web/index.html`（无需服务器、无第三方依赖）：

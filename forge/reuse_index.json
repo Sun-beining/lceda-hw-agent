@@ -1,0 +1,127 @@
+{
+  "_note": "开工前复用清单。kind: calc=本项目计算器 / kb=知识库 / tool=本项目工具 / official=官方能力 / external=开源库 / legacy=我个人旧资产（不属任何公司）。新增条目要写清 covers 与 effort。",
+  "items": [
+    {
+      "id": "R-CALC-Z0",
+      "kind": "calc",
+      "name": "微带/带状线阻抗计算",
+      "entry": "forge/calc/basic.py:microstrip_z0 / stripline_z0",
+      "covers": ["微带", "带状线", "阻抗", "50欧", "特征阻抗", "线宽计算"],
+      "effort": 0,
+      "note": "已带黄金值与前提，直接调；差分阻抗故意不给数字（需场求解）"
+    },
+    {
+      "id": "R-CALC-WIDTH",
+      "kind": "calc",
+      "name": "线宽按电流算（IPC-2221）",
+      "entry": "forge/calc/basic.py:trace_width_ipc2221",
+      "covers": ["线宽", "载流", "电流", "温升", "铜厚", "电源走线"],
+      "effort": 0,
+      "note": "不要自己推公式；内层系数不同已封装"
+    },
+    {
+      "id": "R-CALC-DROP",
+      "kind": "calc",
+      "name": "走线压降",
+      "entry": "forge/calc/basic.py:voltage_drop_mv",
+      "covers": ["压降", "电压跌落", "长走线", "电源"],
+      "effort": 0
+    },
+    {
+      "id": "R-CALC-I2C",
+      "kind": "calc",
+      "name": "I²C 上升时间",
+      "entry": "forge/calc/basic.py:i2c_rise_time_ns",
+      "covers": ["i2c", "上拉", "上升沿", "总线电容", "400k"],
+      "effort": 0
+    },
+    {
+      "id": "R-KB-REFLOW",
+      "kind": "kb",
+      "name": "回流路径 / 跨分割知识条目",
+      "entry": "forge/kb/entries.json:K-PCB-002",
+      "covers": ["回流", "跨分割", "参考面", "地平面", "emi"],
+      "effort": 0
+    },
+    {
+      "id": "R-KB-CROSSTALK",
+      "kind": "kb",
+      "name": "串扰与 3W 规则",
+      "entry": "forge/kb/entries.json:K-PCB-001",
+      "covers": ["串扰", "3w", "间距", "平行走线"],
+      "effort": 0
+    },
+    {
+      "id": "R-TOOL-EDA",
+      "kind": "tool",
+      "name": "EDA CLI 薄封装（探针/读工程）",
+      "entry": "forge/tools/eda.py:probe_env / project_info",
+      "covers": ["lceda-pro", "cli", "打开工程", "读工程", "会话"],
+      "effort": 0,
+      "note": "已含噪声过滤与输入溯源，不要重写 subprocess 调用"
+    },
+    {
+      "id": "R-TOOL-NETS",
+      "kind": "tool",
+      "name": "网络标号审计（双真值）",
+      "entry": "cases/case1_555/layout/verify_nets.py",
+      "covers": ["网络", "网表", "标号", "连通", "校验"],
+      "effort": 1,
+      "note": "可参数化后收编成 forge 工具"
+    },
+    {
+      "id": "R-OFFICIAL-CLI-SKILL",
+      "kind": "official",
+      "name": "嘉立创官方 CLI Skill（easyeda-cli-skill）",
+      "entry": "https://github.com/easyeda/easyeda-cli-skill",
+      "covers": ["cli", "检测客户端", "打开工程", "导出网表", "bom", "gerber", "截图", "doc api", "格式"],
+      "effort": 0,
+      "note": "官方维护；已装在本机 skills 目录。能用它就不要自己写 CLI 适配"
+    },
+    {
+      "id": "R-OFFICIAL-EPRJ3-FMT",
+      "kind": "official",
+      "name": ".eprj3 文件夹格式说明（每个新工程自带）",
+      "entry": "$PROJECT/eprj3-intro.md",
+      "covers": ["eprj3", "工程格式", "文件结构", "解析工程"],
+      "effort": 0,
+      "note": "官方随工程生成格式文档；先读它，别反推"
+    },
+    {
+      "id": "R-EXT-SKRF",
+      "kind": "external",
+      "name": "scikit-rf（S 参数/传输线）",
+      "entry": "pip install scikit-rf",
+      "covers": ["s参数", "传输线", "射频", "sparam"],
+      "effort": 2,
+      "note": "引入前确认：是否只为一条公式就加依赖（本项目原则：零第三方依赖优先）"
+    },
+    {
+      "id": "R-EXT-NGSPICE",
+      "kind": "external",
+      "name": "ngspice（电路仿真）",
+      "entry": "本机已装（ngspice_con.exe）",
+      "covers": ["仿真", "spice", "瞬态", "交流分析", "波形"],
+      "effort": 1,
+      "note": "本机可用；不要自己写求解器去算运放/滤波器"
+    },
+    {
+      "id": "R-EXT-KICAD-CLI",
+      "kind": "external",
+      "name": "kicad-cli（PCB DRC）",
+      "entry": "D:/Tools/KiCad/bin/kicad-cli.exe",
+      "covers": ["drc", "设计规则", "间距检查", "pcb 检查"],
+      "effort": 0,
+      "note": "几何规则一律用原生 DRC，不自写（本项目已有教训）"
+    },
+    {
+      "id": "R-LEGACY-JUDGE",
+      "kind": "legacy",
+      "name": "旧框架的判据写法（三关/双真值/台账）",
+      "entry": "个人自研工具链（不属任何公司资产）",
+      "covers": ["判据", "三关", "双真值", "台账", "阴阳对照", "验收表"],
+      "effort": 1,
+      "note": "搬纪律不搬代码；引用时只写方法与结论，不带任何公司项目数据"
+    }
+  ]
+}

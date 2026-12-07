@@ -102,6 +102,28 @@ ok("阴：引用不存在的计算器 → 拦住", not c.ok and c.unknown, c.det
 
 print()
 print("=" * 66)
+print("  [4] 复用闸门 C5（不重复造轮子）")
+print("=" * 66)
+from forge.judge import reuse      # noqa: E402
+from forge.judge.gates import GATES  # noqa: E402
+
+d1 = reuse.plan("算一下微带线阻抗")
+ok("已有计算器 → REUSE 且可开工", d1.verdict == "reuse" and d1.ok, d1.verdict)
+d2 = reuse.plan("写一个 3D 外壳渲染器")
+ok("四路无候选 → BUILD 且不许开工", d2.verdict == "build" and not d2.ok, d2.verdict)
+d3 = reuse.confirm(reuse.plan("写一个 3D 外壳渲染器"), "")
+ok("BUILD 不给理由 → 拦住", not reuse.gate_check(d3)["passed"], d3.reason)
+d4 = reuse.confirm(reuse.plan("写一个 3D 外壳渲染器"),
+                   "查过 calc / kb / 官方 skill / 旧资产，均无现成方案，必须自研")
+ok("BUILD 给了理由 → 放行", reuse.gate_check(d4)["passed"], d4.reason)
+d5 = reuse.plan("解析 eprj3 工程格式")
+ok("官方格式文档命中（不自己反推）",
+   any(c["id"] == "R-OFFICIAL-EPRJ3-FMT" for c in d5.candidates),
+   [c["id"] for c in d5.candidates])
+ok("G-S0-01 已注册到判据表", any(g.id == "G-S0-01" for g in GATES))
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

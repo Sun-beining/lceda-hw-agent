@@ -16,6 +16,7 @@ from typing import Any, Dict, List
 from . import kb
 from .calc import basic as calc
 from .core.loop import Budget, Loop, Step
+from .judge import reuse as reuse_mod
 from .judge.gates import GATES
 from .tools import eda as _eda          # noqa: F401  （import 即注册）
 from .tools.base import REGISTRY, audit
@@ -151,6 +152,26 @@ def cmd_calc(args) -> int:
     return 0
 
 
+def cmd_reuse(args) -> int:
+    d = reuse_mod.plan(args.task)
+    d = reuse_mod.confirm(d, args.reason or "")
+    print("=" * 68)
+    print("  复用检查（开工前）：%s" % args.task)
+    print("=" * 68)
+    if not d.candidates:
+        print("  四路都没命中 —— 这一项确实要新建")
+    for c in d.candidates:
+        print("  [%s] %-28s effort=%s score=%s" % (c["kind"], c["name"], c["effort"], c.get("_score")))
+        print("       入口：%s" % c["entry"])
+        if c.get("note"):
+            print("       备注：%s" % c["note"])
+    print()
+    print("  结论：%s%s" % (d.verdict.upper(), ("　理由：" + d.reason) if d.reason else ""))
+    ok = reuse_mod.gate_check(d)["passed"]
+    print("  ==> %s" % ("可以开工" if ok else "不许开工（选 build 必须写 --reason，≥10 字）"))
+    return 0 if ok else 1
+
+
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="forge", description="铸板 Forge · 端到端硬件开发 Agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -176,6 +197,11 @@ def main(argv: List[str] | None = None) -> int:
     p5.add_argument("name")
     p5.add_argument("pairs", nargs="*", help="key=value 形式的输入")
     p5.set_defaults(func=cmd_calc)
+
+    p6 = sub.add_parser("reuse", help="开工前查复用（C5 闸门）")
+    p6.add_argument("task")
+    p6.add_argument("--reason", default="", help="选 build 时必填：为什么不能复用")
+    p6.set_defaults(func=cmd_reuse)
 
     args = ap.parse_args(argv)
     return args.func(args)

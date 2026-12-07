@@ -87,3 +87,22 @@ def _erc_clean(ctx):
                       detail={"n": len(errs), "sample": errs[:5]},
                       counter_example="留一个浮空引脚不标 NC → CHECKFLOATPIN",
                       hint="浮空脚：要么标 NC，要么接 GND（屏蔽/固定脚必须接地）")
+
+@gate("G-S0-01", "s0", "process", "开工前必须查过复用（不重复造轮子）",
+      needs=["reuse"])
+def _reuse_checked(ctx):
+    """C5：没有复用结论，不许开工；选 build 必须写理由。
+
+    为什么放在 s0（第 0 阶段）而不是事后：事后查复用，代码已经写完了，
+    人只会说「下次注意」。只有开工前拦，才叫流程。
+    """
+    r = ctx["reuse"]
+    cands = r.get("candidates") or []
+    top = cands[0]["id"] if cands else None
+    passed = bool(r.get("ok"))
+    return GateResult(
+        passed=passed,
+        detail={"verdict": r.get("verdict"), "top_candidate": top,
+                "reason": r.get("reason") or "", "n_candidates": len(cands)},
+        counter_example="要算微带阻抗却新建一个计算器 → verdict=build 且无理由 → 红",
+        hint="先跑 `python -m forge reuse \"<要做的事>\"`；若确需新建，写清为什么三路都不行")
