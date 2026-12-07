@@ -100,18 +100,24 @@ MODELS = [
 ]
 
 
-def _llm(system: str, user: str, timeout: int = 90, model: str = "") -> tuple:
+def _llm(system: str, user: str, timeout: int = 90, model: str = "",
+         thinking: bool = False) -> tuple:
     """调 DeepSeek。返回 (text, model, error)。没有 key 就直接返回错误，不假装。"""
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         return "", "", "NO_KEY"
-    body = json.dumps({
+    payload = {
         "model": model or "deepseek-flash",
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
-        "temperature": 0.2,
         "max_tokens": 2600,
-    }).encode("utf-8")
+        # ★ 官方文档：thinking 默认开启(effort=high)；交付物要的是答案不是 CoT，
+        #   所以文档生成显式关闭；thinking 模式下 temperature 无效，故只在非思考时设。
+        "thinking": {"type": "enabled" if thinking else "disabled"},
+    }
+    if not thinking:
+        payload["temperature"] = 0.2
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         "https://api.deepseek.com/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
@@ -119,11 +125,31 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "") -> tuple:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8"))
         u = d.get("usage") or {}
+        mid = d.get("model", "deepseek-flash")
+        price = next((m.get("price_cny") for m in MODELS if m["id"] == mid
+                      or m["id"] in mid), {"in": 1.0, "out": 2.0})
+        pin, pout = float(price.get("in", 1.0)), float(price.get("out", 2.0))
+        cost = ((u.get("prompt_tokens") or 0) * pin + (u.get("completion_tokens") or 0) * pout) / 1e6
+        msg = d["choices"][0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        # ★ 空内容必须当错误处理：否则会静默产出空文档（刚才真踩了）
+        if not content:
+            alt = (msg.get("reasoning_content") or "").strip()
+            if alt:
+                content = alt
+            else:
+                fr = d["choices"][0].get("finish_reason")
+                LAST_USAGE.update({"prompt_tokens": u.get("prompt_tokens"),
+                                   "completion_tokens": u.get("completion_tokens"),
+                                   "total_tokens": u.get("total_tokens"), "model": mid})
+                return "", mid, "EMPTY_CONTENT(finish=%s, completion=%s)" % (
+                    fr, u.get("completion_tokens"))
         LAST_USAGE.update({"prompt_tokens": u.get("prompt_tokens"),
                            "completion_tokens": u.get("completion_tokens"),
                            "total_tokens": u.get("total_tokens"),
-                           "model": d.get("model", "deepseek-flash")})
-        return d["choices"][0]["message"]["content"], d.get("model", "deepseek-flash"), ""
+                           "cost_cny": round(cost, 6), "price": {"in": pin, "out": pout},
+                           "model": mid})
+        return content, mid, ""
     except urllib.error.HTTPError as e:
         return "", "", "HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))
     except Exception as e:                                    # noqa: BLE001
@@ -169,7 +195,7 @@ def clarify(message: str, model: str = "") -> Dict:
     t0 = time.time()
     mem = memory.context("guide", message, limit=5)
     _u = "需求：%s" % message + (("\n\n" + mem) if mem else "")
-    md, used, err = _llm(CLARIFY_SYSTEM, _u, timeout=240, model=model)
+    md, used, err = _llm(CLARIFY_SYSTEM, _u, timeout=240, model=model, thinking=True)
     if err:
         return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
                 "fallback": True, "llm_error": err, "model": "",
@@ -183,7 +209,7 @@ def clarify(message: str, model: str = "") -> Dict:
     if not ok:
         # 一次修补：要求只输出 JSON
         md2, _, err2 = _llm(CLARIFY_SYSTEM + "\n上次输出不是合法 JSON，请只输出 JSON 对象。",
-                            "需求：%s" % message, timeout=240, model=model)
+                            "需求：%s" % message, timeout=240, model=model, thinking=False)
         d2 = _parse_json_loose(md2)
         qs2 = (d2 or {}).get("questions") or []
         if isinstance(qs2, list) and 2 <= len(qs2) <= 8:
@@ -280,18 +306,23 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
     stages.append(_stage("查复用（不重复造轮子）", t, verdict=d.verdict))
 
     t = time.time()
-    miss = missing_slots(message, slots)
-    stages.append(_stage("判断槽位", t, missing=len(miss)))
-
-    if miss:
-        return {"kind": "ask", "questions": miss, "stages": stages,
-                "kb_hits": [{"id": e["id"], "title": e["title"]} for e in entries],
-                "reuse": d.as_dict(), "elapsed_ms": int((time.time() - t_all) * 1000),
-                "thinking": False}
+    # ★ 2026-12-07 修复：这里以前用**固定 5 槽位**判断"还缺什么"，
+    #   而追问是模型动态生成的（key 是 coil_spec/input_level…），
+    #   永远匹配不上 => 用户答完照样被固定清单打回来。这就是"确认后又跳回模板"的根因。
+    #   现在的规则：只要用户带来任何已确认项，就直接出文档；
+    #   一项都没有时，交给 clarify() 动态问（不再用固定清单）。
+    if not slots:
+        c = clarify(message, model)
+        c["stages"] = stages + (c.get("stages") or [])
+        c["kb_hits"] = [{"id": e["id"], "title": e["title"]} for e in entries]
+        c["reuse"] = d.as_dict()
+        c["elapsed_ms"] = int((time.time() - t_all) * 1000)
+        return c
+    stages.append(_stage("确认项已齐（跳过追问）", t, n=len(slots)))
 
     t = time.time()
     md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries),
-                         timeout=300, model=model)
+                         timeout=300, model=model, thinking=False)
     stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
                          t, model=used or "-", error=err or ""))
 
@@ -313,6 +344,14 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
             if c2.ok:
                 md, c = md2, c2
     stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
+    if not c.ok:
+        # 证据不足通常不是模型的错，而是**知识库没覆盖这个领域**。
+        # 按用户定的分工：这类"缺东西"交给优化模型去补，不要卡住交付。
+        try:
+            memory.append("optimizer", "gap", "知识库未覆盖", message[:80],
+                          tags=["kb-gap"] + list(slots)[:4])
+        except Exception:                                 # noqa: BLE001
+            pass
 
     try:
         memory.append("guide", "decision", "已确认参数", json.dumps(slots, ensure_ascii=False),
@@ -323,7 +362,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
     except Exception:                                     # noqa: BLE001
         pass
     return {"kind": "doc", "md": md, "model": used, "usage": dict(LAST_USAGE),
-            "cite": c.detail(), "stages": stages,
+            "cite": c.detail(), "kb_gap": not c.ok, "stages": stages,
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
 

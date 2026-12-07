@@ -146,6 +146,15 @@
             border-radius:999px;padding:1px 8px;font-size:11.5px}
   .meta .no{color:var(--warn);background:var(--warn-bg);border:1px solid #f1dcb5;
             border-radius:999px;padding:1px 8px;font-size:11.5px}
+  .sup{margin:10px 0 4px;border-top:1px dashed #dfeceb;padding-top:9px}
+  .sup-h{font-size:12px;color:var(--muted);margin-bottom:6px}
+  .sup input{width:100%;border:1px solid var(--line-strong);border-radius:9px;padding:7px 10px;
+             font:inherit;font-size:12.5px;background:#fbfdfd;outline:none}
+  .sup input:focus{border-color:var(--accent);background:#fff}
+  .sup-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+  .sup-chips button{border:1px solid var(--line-strong);background:#fff;color:var(--ink-2);
+                    border-radius:999px;padding:4px 10px;font-size:12px;cursor:pointer}
+  .sup-chips button:hover{border-color:var(--accent);color:var(--accent-ink);background:var(--accent-2)}
   .think{margin:6px 0 8px}
   .think summary{cursor:pointer;font-size:12px;color:var(--ink-2);outline:none}
   .think summary:hover{color:var(--accent-ink)}
@@ -780,6 +789,7 @@ const SERVED = location.protocol.indexOf("http") === 0;
   }).catch(() => { el.innerHTML = '<span class="dot"></span>后端不可用'; });
 })();
 let LAST_MD = "";
+let LAST_REQ = "", LAST_SLOTS = {}, LAST_MODEL = "";
 
 async function apiClarify(message, model) {
   const r = await fetch("/api/clarify", {
@@ -820,7 +830,12 @@ function stagesHtml(d) {
     : c.ok === false ? `<span class="no">引用不足 ${Math.round((c.ratio || 0) * 100)}%</span>` : `<span class="no">未校验</span>`;
   const dyn = d.dynamic === true ? '<span class="ok">模型生成的追问</span>'
     : d.dynamic === false ? '<span class="no">兜底清单</span>' : "";
-  return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${badge} ${dyn}</div>
+  const u = d.usage || {};
+  const cost = (u.cost_cny != null) ? "¥" + Number(u.cost_cny).toFixed(4) : "";
+  const tok = u.total_tokens ? (u.total_tokens + " tokens") : "";
+  const money = [tok, cost].filter(Boolean).join(" · ");
+  return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms`
+    + (money ? " · " + money : "") + ` · ${badge} ${dyn}</div>
           <details class="think"><summary>思考过程（${(d.stages || []).length} 步）</summary><ul class="stages">${st}</ul></details>`;
 }
 
@@ -830,7 +845,33 @@ function showDoc(d, bubble) {
   bubble.innerHTML = `<p>已生成：<b>${LAST_MD.split("\n").length}</b> 行 · ${d.elapsed_ms}ms</p>`
     + stagesHtml(d)
     + (d.llm_error ? `<p class="hint">模型不可用（${esc(d.llm_error)}），已降级为规则拼装。</p>` : "")
-    + `<p class="hint">右侧可切「原理图 / PCB Layout / 检查表」，也能复制或下载 .md。</p>`;
+    + (d.kb_gap ? `<p class="hint" style="color:var(--warn)">证据不足：这个领域知识库还没覆盖，
+        已记入优化模型待办（补条目）。下面内容请当作"方向"而不是"结论"。</p>` : "")
+    + `<p class="hint">右侧可切页签、复制或下载 .md。</p>`
+    + `<div class="sup">
+         <div class="sup-h">这是底稿 —— 要补什么、改哪里，你说了算（AI 不替你定）</div>
+         <input id="sup" placeholder="例如：加一个充电指示灯 / 换成 2 层 / 再算一下 1A 的压降">
+         <div class="sup-chips">
+           <button data-t="加一个充电状态指示灯，并说明怎么接">加指示灯</button>
+           <button data-t="补充热设计与散热估算">补热设计</button>
+           <button data-t="把叠层与阻抗那节再展开，给出具体线宽">展开阻抗</button>
+           <button data-t="给出最坏情况与失效风险清单">风险清单</button>
+         </div>
+       </div>`;
+  const box = bubble.querySelector(".sup");
+  if (box) {
+    const go = async (text) => {
+      if (!text || !text.trim()) return;
+      LAST_SLOTS = LAST_SLOTS || {};
+      await finishApi(LAST_REQ + "\n补充要求：" + text.trim(), LAST_SLOTS, bubble, LAST_MODEL);
+    };
+    box.querySelector("#sup").addEventListener("keydown", e => {
+      if (e.key === "Enter") { e.preventDefault(); go(e.target.value); }
+    });
+    box.querySelectorAll(".sup-chips button").forEach(b => {
+      b.onclick = () => go(b.dataset.t);
+    });
+  }
 }
 
 async function generate(req) {
@@ -864,6 +905,7 @@ async function generate(req) {
           await finishApi(req, {}, bubble, mdl);
         };
       } else if (d.kind === "doc") {
+        LAST_REQ = req; LAST_SLOTS = {}; LAST_MODEL = mdl;
         showDoc(d, bubble);
       } else {
         bubble.innerHTML = `<p class="hint">模型没给出有效问题（${esc(d.llm_error || "未知")}），改用兜底清单。</p>`
@@ -902,6 +944,7 @@ async function generate(req) {
 }
 
 async function finishApi(req, slots, bubble, model) {
+  LAST_REQ = req; LAST_SLOTS = slots || {}; LAST_MODEL = model || "";
   const tk = ticker("模型正在写文档（约 10~30 秒），写完会做引用校验");
   bubble.innerHTML = ""; bubble.appendChild(tk);
   try {
