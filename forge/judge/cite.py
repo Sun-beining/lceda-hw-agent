@@ -19,7 +19,7 @@ from typing import Dict, List
 
 from .. import kb
 
-TAG_RE = re.compile(r"\[(K-[A-Z]+-\d{3}|CALC:[a-z0-9_]+)\]")
+TAG_RE = re.compile(r"\[(K-[A-Z]+-\d{3}|CALC:[a-z0-9_]+|EXT:[^\]\n]{1,80})\]")
 
 # 允许不带引用的句式（流程性/口语性，不含技术断言）
 ALLOW_PREFIX = ("好的", "收到", "我理解", "接下来", "先确认", "请确认", "明白了")
@@ -29,12 +29,14 @@ ALLOW_PREFIX = ("好的", "收到", "我理解", "接下来", "先确认", "请�
 class CiteResult:
     ok: bool
     tags: List[str] = field(default_factory=list)
+    external: List[str] = field(default_factory=list)   # [EXT:...] 外部/通用知识来源
     unknown: List[str] = field(default_factory=list)
     unsourced_lines: List[str] = field(default_factory=list)
     ratio: float = 0.0          # 有来源的行 / 技术性行
 
     def detail(self) -> Dict:
         return {"ok": self.ok, "tags": self.tags, "unknown": self.unknown,
+                "external": self.external,
                 "unsourced": self.unsourced_lines[:5], "ratio": round(self.ratio, 2)}
 
 
@@ -55,8 +57,11 @@ def _is_technical(line: str) -> bool:
 def check(text: str, min_ratio: float = 0.9) -> CiteResult:
     """检查一段答案的引用完整度。"""
     tags = TAG_RE.findall(text or "")
+    external = [t for t in tags if t.startswith("EXT:")]
     unknown = []
     for t in tags:
+        if t.startswith("EXT:"):
+            continue          # 外部来源单独统计，不判"未知"
         if t.startswith("K-"):
             if kb.get(t) is None:
                 unknown.append(t)
@@ -86,5 +91,5 @@ def check(text: str, min_ratio: float = 0.9) -> CiteResult:
     ratio = 1.0 if not lines else (len(lines) - len(unsourced)) / len(lines)
 
     ok = (not unknown) and ratio >= min_ratio
-    return CiteResult(ok=ok, tags=sorted(set(tags)), unknown=unknown,
+    return CiteResult(ok=ok, tags=sorted(set(tags)), external=sorted(set(external)), unknown=unknown,
                       unsourced_lines=unsourced, ratio=ratio)

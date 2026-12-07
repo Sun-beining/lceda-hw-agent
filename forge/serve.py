@@ -279,6 +279,60 @@ def clarify(message: str, model: str = "") -> Dict:
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
+DISCUSS_SYSTEM = """你是硬件设计的「指导模型」，正与用户就一个需求做多轮澄清。
+你会拿到：原始需求 + 已经问过并得到回答的问答对（可能为空）。
+
+你的任务：判断**是否还有必须先确认、否则会做错的点**。
+· 若还有：输出最多 3 个新问题（**不许重复已问过的**），格式同下
+· 若没有了：输出 {"ready": true, "reason": "为什么可以开始"}
+· 若用户答得含糊：可以就同一点追问，但要说清"上次答的是X，还需要Y"
+只输出 JSON：{"ready": false, "questions":[{"key","q","why","impact","opts":[...]}]}
+"""
+
+
+def discuss(message: str, qa: List[Dict], round_no: int = 2, model: str = "") -> Dict:
+    """多轮讨论：够了才出文档。最多 4 轮，之后强制成稿并标'仍有未定'。"""
+    _reset_calls()
+    t0 = time.time()
+    lines = ["需求：%s" % message, "", "已问过并已回答："]
+    if qa:
+        for it in qa:
+            lines.append("- Q：%s\n  A：%s" % (it.get("q", ""), it.get("a", "(未答)")))
+    else:
+        lines.append("（无）")
+    lines += ["", "现在是第 %d 轮。若没有必须再确认的点，就返回 ready=true。" % round_no]
+    mem = memory.context("guide", message, limit=5)
+    if mem:
+        lines += ["", mem]
+    md, used, err = _llm(DISCUSS_SYSTEM, "\n".join(lines),
+                         timeout=240, model=model, thinking=True)
+    if err:
+        return {"ok": False, "ready": True, "questions": [], "llm_error": err,
+                "calls": list(CALLS), "usage": _total_usage(),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+
+    d = _parse_json_loose(md) or {}
+    if d.get("ready") is True:
+        return {"ok": True, "ready": True, "questions": [],
+                "reason": str(d.get("reason") or "")[:300],
+                "calls": list(CALLS), "usage": _total_usage(),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+
+    qs = d.get("questions") or []
+    out = []
+    for i, q in enumerate(qs[:3]):
+        if not isinstance(q, dict) or not q.get("q"):
+            continue
+        out.append({"k": str(q.get("key") or ("r%d_%d" % (round_no, i))),
+                    "name": str(q.get("q"))[:40], "q": str(q.get("q")),
+                    "why": str(q.get("why") or ""), "impact": str(q.get("impact") or ""),
+                    "opts": [str(o) for o in (q.get("opts") or [])][:5] or ["是", "否", "还没定"],
+                    "gate": ""})
+    return {"ok": True, "ready": not out, "questions": out,
+            "round": round_no, "calls": list(CALLS), "usage": _total_usage(),
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
 def _slot_fallback(message: str) -> List[Dict]:
     """兜底：内置 5 槽位（只在模型不可用时用，且会被标 fallback）。"""
     return [dict(s, impact="") for s in missing_slots(message, {})] or [dict(s, impact="") for s in SLOTS]
@@ -296,11 +350,17 @@ def _system_prompt() -> str:
         calcs.append("- %s：%s（前提：%s）" % (name, r["formula"], "；".join(r["assumptions"][:2])))
     return (
         "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n"
-        "**你只有三样工具，不许用别的**：\n"
-        "· 知识库条目（每条带 id / 出处 / 适用条件）\n"
-        "· 经验库（K-LESSON-*，我们实际踩过的坑）\n"
+        "**预置三样工具**（优先用它们）：\n"
+        "· 知识库条目（id / 出处 / 适用条件）\n"
+        "· 经验库（K-LESSON-*，实际踩过的坑）\n"
         "· 计算器（公式 + 前提，数字必须由它算出）\n\n"
-        "**唯一的硬约束**：任何数字或技术断言必须能追溯到 [K-xxx] 或 [CALC:name]。\n"
+        "**但不限于这三样**：\n"
+        "· 可以用你的通用知识、行业惯例、外部资料、别人的设计灵感；\n"
+        "· 可以提出'这里应该有个工具/脚本'，并说明它该算什么（优化模型会去造）；\n"
+        "· 用户的奇思妙想优先于你的套路 —— 先接住，再评估可行性与代价。\n\n"
+        "**唯一的硬约束**：任何数字或技术断言必须能追溯：\n"
+        "· 内部来源 → [K-xxx] / [CALC:name]\n"
+        "· 外部/通用知识 → [EXT:来源名或链路]，并在句末说明'未在本机校验'\n"
         "除此之外**不限制**：结构、篇幅、语气、要不要表格、要不要分节 —— 你自己判断，"
         "以「用户偏好」和这次需求的复杂度为准。简单需求就短，复杂需求才分节。\n"
         "缺关键参数时先问（或标为待确认），**绝不编数字**。\n\n"
@@ -485,7 +545,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/api/ask", "/api/clarify", "/api/pref"):
+        if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -508,6 +568,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     memory.user_set(k, v)
                     self._json({"ok": True, "pref": memory.user_all()})
+                return
+            if route == "/api/discuss":
+                self._json(discuss(msg, body.get("qa") or [],
+                                   int(body.get("round") or 2), mdl))
                 return
             if route == "/api/clarify":
                 self._json(clarify(msg, mdl))

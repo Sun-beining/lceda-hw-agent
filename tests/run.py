@@ -96,6 +96,10 @@ unk = """1A 用 0.30mm [K-NOTEXIST-999]"""
 u = cite.check(unk)
 ok("阴：引用不存在的条目 → 拦住", not u.ok and u.unknown, u.detail())
 
+ext_ok = """继电器的线圈续流要用 1N4148，反向耐压按线圈电压 2 倍留余量 [EXT:常用继电器驱动电路惯例]"""
+e1 = cite.check(ext_ok)
+ok("阳：外部来源 [EXT:] 可作来源", e1.ok and len(e1.external) == 1, e1.detail())
+
 calcbad = """阻抗 50Ω [CALC:no_such_calc]"""
 c = cite.check(calcbad)
 ok("阴：引用不存在的计算器 → 拦住", not c.ok and c.unknown, c.detail())

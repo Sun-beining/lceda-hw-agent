@@ -845,7 +845,8 @@ function stagesHtml(d) {
   const st = (d.stages || []).map(s =>
     `<li><span>${esc(s.stage)}</span><b>${s.ms}ms</b></li>`).join("");
   const c = d.cite || {};
-  const badge = c.ok === true ? `<span class="ok">引用 ${Math.round((c.ratio || 0) * 100)}% · ${ (c.tags||[]).length } 个来源</span>`
+  const ext = (c.external || []).length;
+  const badge = c.ok === true ? `<span class="ok">引用 ${Math.round((c.ratio || 0) * 100)}% · ${ (c.tags||[]).length } 个来源${ext ? "（含 " + ext + " 条外部）" : ""}</span>`
     : c.ok === false ? `<span class="no">引用不足 ${Math.round((c.ratio || 0) * 100)}%</span>` : `<span class="no">未校验</span>`;
   const dyn = d.dynamic === true ? '<span class="ok">模型生成的追问</span>'
     : d.dynamic === false ? '<span class="no">兜底清单</span>' : "";
@@ -920,6 +921,8 @@ function showDoc(d, bubble) {
 
 async function generate(req) {
   addMsg("me", esc(req));
+  input.value = "";                       // ★ bug 修复：发送后立刻清空输入框
+  input.style.height = "auto";
   const t = addMsg("forge", "");
   const bubble = t.querySelector(".bubble");
   const tk = ticker("正在思考：检索知识库 → 查复用 → 判断槽位");
@@ -942,7 +945,8 @@ async function generate(req) {
             if (picked) slots[q.k] = picked.value;
           });
           bubble.querySelector(".ask").remove();
-          await finishApi(req, slots, bubble, mdl);
+          const qa = d.questions.map(q => ({ q: q.q, a: slots[q.k] || "还没定" }));
+          await discussNext(req, slots, qa, 2, bubble, mdl);
         };
         bubble.querySelector("#askSkip").onclick = async () => {
           bubble.querySelector(".ask").remove();
@@ -985,6 +989,53 @@ async function generate(req) {
     bubble.innerHTML = `<p>关键参数都齐了，直接出文件。</p>`;
     finish(req, {});
   }
+}
+
+async function discussNext(req, slots, qa, round, bubble, model) {
+  const tk = ticker(`第 ${round} 轮：看还有没有没定清楚的（最多 4 轮）`);
+  bubble.innerHTML = ""; bubble.appendChild(tk);
+  try {
+    const d = await apiDiscuss(req, qa, round, model);
+    tk.stop();
+    const done = d.ready || !(d.questions || []).length || round >= 4;
+    if (done) {
+      if (!d.ready && round >= 4) {
+        bubble.innerHTML = `<p class="hint" style="color:var(--warn)">已问 4 轮，仍有些没定 —— 先把已有的写成稿，未定的会列在文末。</p>`;
+      }
+      await finishApi(req, slots, bubble, model);
+      return;
+    }
+    bubble.innerHTML = stagesHtml(d) + traceHtml(d)
+      + `<p>还有 <b>${d.questions.length}</b> 点没定清（第 ${round} 轮）。</p>`
+      + askHtml(d.questions, { dynamic: true });
+    bubble.querySelector("#askOk").onclick = async () => {
+      const add = {};
+      d.questions.forEach(q => {
+        const picked = bubble.querySelector('input[name="' + q.k + '"]:checked');
+        add[q.k] = picked ? picked.value : "还没定";
+      });
+      bubble.querySelector(".ask").remove();
+      const nq = qa.concat(d.questions.map(q => ({ q: q.q, a: add[q.k] })));
+      await discussNext(req, Object.assign({}, slots, add), nq, round + 1, bubble, model);
+    };
+    bubble.querySelector("#askSkip").onclick = async () => {
+      bubble.querySelector(".ask").remove();
+      await finishApi(req, slots, bubble, model);
+    };
+  } catch (e) {
+    tk.stop();
+    bubble.innerHTML = `<p class="hint">讨论环节出错：${esc(String(e.message || e))}，直接出稿。</p>`;
+    await finishApi(req, slots, bubble, model);
+  }
+}
+
+async function apiDiscuss(message, qa, round, model) {
+  const r = await fetch("/api/discuss", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, qa: qa || [], round: round || 2, model: model || "" })
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
 }
 
 async function finishApi(req, slots, bubble, model) {
