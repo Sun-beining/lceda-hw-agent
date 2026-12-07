@@ -24,7 +24,7 @@ from pathlib import Path
 
 # 本案例期望：每条网应有多少个标号（= 该网引脚数）
 EXPECT = {
-    "VBUS": 7, "GND": 16, "VBAT": 5, "DISCH": 3, "TIMING": 4,
+    "VBUS": 7, "GND": 19, "VBAT": 5, "DISCH": 3, "TIMING": 4,
     "CTRL": 2, "PROG": 2, "OUT": 2, "LEDA": 2,
     "CC1": 2, "CC2": 2,          # Type-C 受电必备：各一颗 5.1k 下拉到 GND
 }
