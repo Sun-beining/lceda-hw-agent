@@ -169,6 +169,33 @@ ok("干净状态 → 一轮 PASS（不打回）",
 
 print()
 print("=" * 66)
+print("  [6] 四本记忆 + 上下文注入")
+print("=" * 66)
+import os, tempfile                       # noqa: E402
+_tmp = tempfile.mkdtemp(prefix="forge_mem_")
+os.environ["FORGE_MEMORY_DIR"] = _tmp      # 用临时目录，别污染真记忆
+from forge import memory                  # noqa: E402
+
+ok("四个角色都有独立记忆", set(memory.ROLES) == {"guide", "executor", "checker", "optimizer"})
+memory.append("guide", "requirement", "继电器板", "24V 输入，光耦隔离，8 路", tags=["relay"])
+memory.append("guide", "decision", "已确认参数", "coil=24V 0.4W; input=3.3V")
+memory.append("executor", "failure", "place_component", "库缺料时报 LACK_STOCK")
+ok("写入后能读回（guide=2）", len(memory.load("guide")) == 2, memory.stats())
+ok("executor 的记忆不会被 guide 读到", len(memory.load("guide")) == 2 and len(memory.load("executor")) == 1)
+hits = memory.search("guide", "继电器")
+ok("按语义检索命中", bool(hits) and hits[0]["key"] == "继电器板", [h["key"] for h in hits])
+ctx = memory.context("guide", "继电器板", limit=4)
+ok("上下文里含记忆内容", "继电器" in ctx and "已确认参数" in ctx, ctx[:60])
+memory.user_set("style", "简洁")
+ok("用户偏好写入并出现在上下文", "style=简洁" in memory.context("guide", "继电器", 3))
+try:
+    memory.load("nobody")
+    ok("未知角色应报错", False)
+except ValueError:
+    ok("未知角色报错（记忆也讲权限）", True)
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

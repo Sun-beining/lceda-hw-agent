@@ -169,6 +169,16 @@
       <label>指导模型</label>
       <select id="model"></select>
     </div>
+    <div class="pick" id="prefbox" style="display:none">
+      <label>风格</label>
+      <select id="pref">
+        <option value="自动">自动</option>
+        <option value="简洁">简洁</option>
+        <option value="详细">详细</option>
+        <option value="表格为主">表格为主</option>
+      </select>
+    </div>
+    <div class="pill" id="mem" title="四个角色各自的记忆条数">记忆 …</div>
     <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
   </header>
 
@@ -740,6 +750,24 @@ const SERVED = location.protocol.indexOf("http") === 0;
   const el = document.getElementById("mode");
   if (!el) return;
   if (!SERVED) { el.innerHTML = '<span class="dot"></span>本地规则模式 · 无后端'; el.title = "双击 HTML 打开时无法调用后端"; return; }
+  fetch("/api/memory").then(r => r.json()).then(d => {
+    const el = document.getElementById("mem");
+    if (el && d.stats) {
+      el.textContent = "记忆 指" + d.stats.guide + "·执" + d.stats.executor
+        + "·检" + d.stats.checker + "·优" + d.stats.optimizer;
+    }
+    const pb = document.getElementById("prefbox"), ps = document.getElementById("pref");
+    if (pb && ps) {
+      pb.style.display = "flex";
+      if (d.pref && d.pref.style) ps.value = d.pref.style;
+      ps.onchange = () => {
+        fetch("/api/pref", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: "style", value: ps.value }) })
+          .then(r => r.json()).then(() => flash2("风格已记住：" + ps.value)).catch(() => {});
+      };
+    }
+  }).catch(() => {});
+
   fetch("/api/models").then(r => r.json()).then(m => {
     const sel = document.getElementById("model"), box = document.getElementById("pick");
     if (!sel || !m.models) return;
@@ -936,6 +964,14 @@ document.getElementById("dl").onclick = () => {
   a.download = "原理图设计指导.md";
   a.click(); URL.revokeObjectURL(a.href);
 };
+function flash2(msg) {
+  const el = document.getElementById("mem");
+  if (!el) return;
+  const old = el.textContent;
+  el.textContent = msg;
+  setTimeout(() => { el.textContent = old; }, 1600);
+}
+
 function flash(msg) {
   const b = document.getElementById("copy"), old = b.textContent;
   b.textContent = msg; setTimeout(() => b.textContent = old, 1200);

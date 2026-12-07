@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import kb
+from . import kb, memory
 from .calc import basic as calc
 from .judge import cite, reuse
 
@@ -131,14 +131,16 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "") -> tuple:
 
 
 CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 需求沟通阶段。
+你手上只有三样东西：知识库（原理图设计知识）、经验库（K-LESSON 踩过的坑）、计算器。
 用户会给一句产品需求。你要找出：**必须先确认、否则设计一定会做错的参数**。
+如果"你记得"里有用户已经答过的，不要再问。
 
 硬规则：
 1. 只问真正影响设计的：供电架构、电流量级、层数与是否需要控阻抗、接口电平、热/散热、结构尺寸、认证与成本边界。
 2. **不要问需求里已经写明的**。如果需求写"锂电池供电"，就别再问"电从哪来"。
 3. 3~6 个，宁少不滥；每问都必须能说出"不确认会导致什么具体的错"。
 4. 每个问题给 2~4 个候选答案，最后一个通常是"还没定"。
-5. 只输出 JSON，不要任何解释文字：
+5. 只输出 JSON（这是接口要求，不是文风要求），不要解释文字：
 {"questions":[{"key":"英文短键","q":"问题","why":"为什么要问","impact":"不确认会怎样","opts":["选项1","选项2"]}]}
 """
 
@@ -165,7 +167,9 @@ def clarify(message: str, model: str = "") -> Dict:
     并且在返回里明确标 fallback=True —— 不让"模板"冒充"理解"。
     """
     t0 = time.time()
-    md, used, err = _llm(CLARIFY_SYSTEM, "需求：%s" % message, timeout=240, model=model)
+    mem = memory.context("guide", message, limit=5)
+    _u = "需求：%s" % message + (("\n\n" + mem) if mem else "")
+    md, used, err = _llm(CLARIFY_SYSTEM, _u, timeout=240, model=model)
     if err:
         return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
                 "fallback": True, "llm_error": err, "model": "",
@@ -200,6 +204,13 @@ def clarify(message: str, model: str = "") -> Dict:
             "opts": [str(o) for o in q.get("opts")][:5],
             "gate": "",
         })
+    try:
+        memory.append("guide", "requirement", message[:60], message,
+                      tags=[q["k"] for q in out][:6])
+        memory.append("guide", "questions", "本次追问 %d 条" % len(out),
+                      "；".join(q["q"][:30] for q in out)[:400])
+    except Exception:                                     # noqa: BLE001
+        pass
     return {"kind": "ask", "questions": out, "dynamic": True, "fallback": False,
             "model": used, "usage": dict(LAST_USAGE),
             "elapsed_ms": int((time.time() - t0) * 1000)}
@@ -211,25 +222,25 @@ def _slot_fallback(message: str) -> List[Dict]:
 
 
 def _system_prompt() -> str:
+    """★ 2026-12-07 调整（用户要求）：
+       只预先提供三样工具；**结构与文风不限制**，按用户习惯来。
+       唯一保留的硬约束是"可追溯" —— 因为没有来源的数字就是幻觉，那不是风格问题。
+    """
     calcs = []
     for name, fn in sorted(calc.ALL.items()):
         r = fn(*([1.0] * (fn.__code__.co_argcount if not fn.__defaults__
                           else fn.__code__.co_argcount - len(fn.__defaults__))))
         calcs.append("- %s：%s（前提：%s）" % (name, r["formula"], "；".join(r["assumptions"][:2])))
     return (
-        "你是硬件设计指导专家，为「零基础想学硬件的人」写一份《原理图设计指导文件》。\n"
-        "硬性规则（违反即作废）：\n"
-        "1. 只能使用下面给出的知识条目与计算器；不许引入未给出的数字或标准。\n"
-        "2. 每一条技术断言后面必须挂来源标签：[K-XXX] 或 [CALC:name]。\n"
-        "3. 参数缺失时只给方向，不许编数字，并在最后一节列出待确认项。\n"
-        "4. 输出 Markdown，五节固定顺序：\n"
-        "   ## 一、需求与规格 / ## 二、分模块原理图要点 / ## 三、PCB Layout 注意事项\n"
-        "   （必须含 3.1 阻抗控制、3.2 信号干扰、3.3 回流路径）/ ## 四、检查表 / ## 五、待确认与不包含\n"
-        "5. 每条建议写成三行：\n"
-        "   - 结论：…… [K-xxx] 或 [CALC:name]   ← 标签必须在【这一行行尾】\n"
-        "   - 为什么：……（承接上一条来源即可，不必重复标签）\n"
-        "   - 常见错：……\n"
-        "   例：- 结论：CC1/CC2 各接 5.1kΩ 下拉到 GND [K-ELEC-003]\n\n"
+        "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n"
+        "**你只有三样工具，不许用别的**：\n"
+        "· 知识库条目（每条带 id / 出处 / 适用条件）\n"
+        "· 经验库（K-LESSON-*，我们实际踩过的坑）\n"
+        "· 计算器（公式 + 前提，数字必须由它算出）\n\n"
+        "**唯一的硬约束**：任何数字或技术断言必须能追溯到 [K-xxx] 或 [CALC:name]。\n"
+        "除此之外**不限制**：结构、篇幅、语气、要不要表格、要不要分节 —— 你自己判断，"
+        "以「用户偏好」和这次需求的复杂度为准。简单需求就短，复杂需求才分节。\n"
+        "缺关键参数时先问（或标为待确认），**绝不编数字**。\n\n"
         "可用计算器：\n" + "\n".join(calcs)
     )
 
@@ -247,7 +258,10 @@ def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
         lines.append("- [%s] %s｜%s｜适用：%s｜依据：%s %s（可信度 %s）"
                      % (e["id"], e["title"], e["claim"], e["when"],
                         ev.get("source"), ev.get("locator"), ev.get("confidence")))
-    lines += ["", "请按规则输出完整的指导文件。不要写开场白，直接从 ## 一、开始。"]
+    mem = memory.context("guide", req, limit=6)
+    if mem:
+        lines += ["", mem]
+    lines += ["", "请按你自己的判断组织输出（结构、篇幅随需求与用户偏好）。"]
     return "\n".join(lines)
 
 
@@ -300,6 +314,14 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
                 md, c = md2, c2
     stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
 
+    try:
+        memory.append("guide", "decision", "已确认参数", json.dumps(slots, ensure_ascii=False),
+                      tags=list(slots)[:6])
+        memory.append("guide", "result", "产出文档", md[:300], tags=["doc"])
+        memory.append("checker", "result", "引用校验", "ok=%s ratio=%s" % (c.ok, round(c.ratio, 2)),
+                      tags=["cite"])
+    except Exception:                                     # noqa: BLE001
+        pass
     return {"kind": "doc", "md": md, "model": used, "usage": dict(LAST_USAGE),
             "cite": c.detail(), "stages": stages,
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
@@ -362,6 +384,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"models": MODELS, "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY"))})
         elif p == "/api/slots":
             self._json({"slots": SLOTS})
+        elif p == "/api/memory":
+            role = "guide"
+            if "role=" in self.path:
+                role = self.path.split("role=", 1)[1].split("&")[0]
+            self._json({"stats": memory.stats(), "role": role,
+                        "recent": memory.recent(role, 6), "pref": memory.user_all()})
         elif p == "/api/kb":
             q = urllib.request.unquote(self.path.split("q=", 1)[1]) if "q=" in self.path else ""
             self._json({"query": q, "hits": kb.search(q, 5)})
@@ -370,7 +398,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/api/ask", "/api/clarify"):
+        if route not in ("/api/ask", "/api/clarify", "/api/pref"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -385,6 +413,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             mdl = body.get("model") or ""
+            if route == "/api/pref":
+                k = (body.get("key") or "").strip()
+                v = (body.get("value") or "").strip()
+                if not k:
+                    self._json({"error": "key required"}, 400)
+                else:
+                    memory.user_set(k, v)
+                    self._json({"ok": True, "pref": memory.user_all()})
+                return
             if route == "/api/clarify":
                 self._json(clarify(msg, mdl))
             else:
@@ -402,6 +439,7 @@ def main(argv=None) -> int:
     print("  Forge 服务已启动： http://%s:%d" % (a.host, a.port))
     print("  知识库 %d 条 · 计算器 %d 支 · 模型 key %s"
           % (len(kb.load()), len(calc.ALL), "有" if os.environ.get("DEEPSEEK_API_KEY") else "无（将降级）"))
+    print("  记忆：%s" % memory.stats())
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

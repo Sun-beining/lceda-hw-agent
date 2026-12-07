@@ -15,3 +15,6 @@ tmp/
 .vscode/
 .idea/
 .DS_Store
+
+# 角色记忆（私有数据，别提交）
+.forge_memory/
