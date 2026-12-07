@@ -87,6 +87,31 @@ def _stage(name: str, t0: float, **extra) -> Dict:
 # ───────────────────────────── LLM ─────────────────────────────
 
 LAST_USAGE: Dict[str, Any] = {}
+CALLS: List[Dict[str, Any]] = []      # 本次请求的完整"干了什么"轨迹
+
+
+def _reset_calls() -> None:
+    CALLS.clear()
+
+
+def _add_call(**kw) -> None:
+    CALLS.append(kw)
+
+
+def _total_usage() -> Dict[str, Any]:
+    """把本次请求里所有 LLM 调用加总 —— 修复'只显示最后一次'的问题。"""
+    llm = [c for c in CALLS if c.get("kind") == "llm"]
+    if not llm:
+        return dict(LAST_USAGE)
+    return {
+        "prompt_tokens": sum(c.get("prompt_tokens") or 0 for c in llm),
+        "completion_tokens": sum(c.get("completion_tokens") or 0 for c in llm),
+        "total_tokens": sum((c.get("prompt_tokens") or 0) + (c.get("completion_tokens") or 0)
+                            for c in llm),
+        "cost_cny": round(sum(c.get("cost_cny") or 0 for c in llm), 6),
+        "model": llm[-1].get("model"),
+        "n_calls": len(llm),
+    }
 
 
 # ★ 官方文档（api-docs.deepseek.com/quick_start/pricing）：deepseek-chat /
@@ -110,7 +135,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         "model": model or "deepseek-flash",
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
-        "max_tokens": 2600,
+        "max_tokens": 4096,
         # ★ 官方文档：thinking 默认开启(effort=high)；交付物要的是答案不是 CoT，
         #   所以文档生成显式关闭；thinking 模式下 temperature 无效，故只在非思考时设。
         "thinking": {"type": "enabled" if thinking else "disabled"},
@@ -121,6 +146,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
     req = urllib.request.Request(
         "https://api.deepseek.com/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8"))
@@ -149,6 +175,16 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
                            "total_tokens": u.get("total_tokens"),
                            "cost_cny": round(cost, 6), "price": {"in": pin, "out": pout},
                            "model": mid})
+        _add_call(kind="llm", name=("模型·思考" if thinking else "模型·作答"),
+                  model=mid, thinking=bool(thinking),
+                  ms=int((time.time() - t0) * 1000),
+                  prompt_tokens=u.get("prompt_tokens"),
+                  completion_tokens=u.get("completion_tokens"),
+                  cost_cny=round(cost, 6),
+                  reasoning=(msg.get("reasoning_content") or "")[:6000],
+                  system_preview=system[:400],
+                  input_preview=user[:1200],
+                  output_preview=content[:1200])
         return content, mid, ""
     except urllib.error.HTTPError as e:
         return "", "", "HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))
@@ -187,6 +223,7 @@ def _parse_json_loose(text: str) -> Optional[Dict]:
 
 
 def clarify(message: str, model: str = "") -> Dict:
+    _reset_calls()
     """**动态追问**：问题由模型读需求后生成，不是固定清单。
 
     失败时（无 key / JSON 不合法 / 数量不合理）才回退到内置清单，
@@ -198,7 +235,7 @@ def clarify(message: str, model: str = "") -> Dict:
     md, used, err = _llm(CLARIFY_SYSTEM, _u, timeout=240, model=model, thinking=True)
     if err:
         return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
-                "fallback": True, "llm_error": err, "model": "",
+                "fallback": True, "llm_error": err, "model": "", "calls": list(CALLS),
                 "elapsed_ms": int((time.time() - t0) * 1000)}
 
     d = _parse_json_loose(md)
@@ -238,7 +275,7 @@ def clarify(message: str, model: str = "") -> Dict:
     except Exception:                                     # noqa: BLE001
         pass
     return {"kind": "ask", "questions": out, "dynamic": True, "fallback": False,
-            "model": used, "usage": dict(LAST_USAGE),
+            "model": used, "usage": _total_usage(), "calls": list(CALLS),
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -293,16 +330,27 @@ def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
 
 # ───────────────────────────── 业务流程 ─────────────────────────────
 
-def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
+def ask(message: str, slots: Dict[str, str], model: str = "",
+        thinking: bool = False) -> Dict:
+    _reset_calls()
     t_all = time.time()
     stages: List[Dict] = []
 
     t = time.time()
     entries = kb.search(message, 6)
+    _add_call(kind="tool", name="检索知识库", tool="kb.search",
+              ms=int((time.time() - t) * 1000),
+              detail={"命中": len(entries),
+                      "条目": [e["id"] for e in entries],
+                      "标题": [e["title"][:24] for e in entries]})
     stages.append(_stage("检索知识库", t, n=len(entries)))
 
     t = time.time()
     d = reuse.plan(message)
+    _add_call(kind="tool", name="查复用", tool="reuse.plan",
+              ms=int((time.time() - t) * 1000),
+              detail={"结论": d.verdict,
+                      "候选": [(c["id"], c["name"]) for c in d.candidates[:3]]})
     stages.append(_stage("查复用（不重复造轮子）", t, verdict=d.verdict))
 
     t = time.time()
@@ -322,7 +370,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
 
     t = time.time()
     md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries),
-                         timeout=300, model=model, thinking=False)
+                         timeout=300, model=model, thinking=thinking)
     stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
                          t, model=used or "-", error=err or ""))
 
@@ -361,8 +409,8 @@ def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
                       tags=["cite"])
     except Exception:                                     # noqa: BLE001
         pass
-    return {"kind": "doc", "md": md, "model": used, "usage": dict(LAST_USAGE),
-            "cite": c.detail(), "kb_gap": not c.ok, "stages": stages,
+    return {"kind": "doc", "md": md, "model": used, "usage": _total_usage(),
+            "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
 
@@ -464,7 +512,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/clarify":
                 self._json(clarify(msg, mdl))
             else:
-                self._json(ask(msg, body.get("slots") or {}, mdl))
+                self._json(ask(msg, body.get("slots") or {}, mdl,
+                               thinking=bool(body.get("thinking"))))
         except Exception as e:                                # noqa: BLE001
             self._json({"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, 500)
 

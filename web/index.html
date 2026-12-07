@@ -146,6 +146,19 @@
             border-radius:999px;padding:1px 8px;font-size:11.5px}
   .meta .no{color:var(--warn);background:var(--warn-bg);border:1px solid #f1dcb5;
             border-radius:999px;padding:1px 8px;font-size:11.5px}
+  .chk{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--ink-2);cursor:pointer}
+  .chk input{accent-color:var(--accent)}
+  .trace{margin:8px 0 6px;border:1px solid #e3efef;border-radius:10px;background:#fbfefd;padding:8px 10px}
+  .trace-h{font-size:12px;color:var(--muted);margin-bottom:6px}
+  ol.timeline{list-style:none;margin:0;padding:0}
+  ol.timeline>li{padding:5px 0;border-top:1px dashed #e6f0ef}
+  ol.timeline>li:first-child{border-top:0}
+  .tl-h{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--ink)}
+  .tl-h span{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .trace details{margin:3px 0 0 0}
+  .trace summary{cursor:pointer;font-size:11.5px;color:var(--accent-ink)}
+  .trace pre{background:#f4fafa;border:1px solid #e3efef;border-radius:8px;padding:8px;
+             margin:4px 0 2px;font-size:11.5px;line-height:1.5;max-height:240px;overflow:auto;white-space:pre-wrap}
   .sup{margin:10px 0 4px;border-top:1px dashed #dfeceb;padding-top:9px}
   .sup-h{font-size:12px;color:var(--muted);margin-bottom:6px}
   .sup input{width:100%;border:1px solid var(--line-strong);border-radius:9px;padding:7px 10px;
@@ -187,6 +200,9 @@
         <option value="表格为主">表格为主</option>
       </select>
     </div>
+    <label class="chk" title="打开后模型会先推理再作答，能看到思考过程，但慢 2~3 倍">
+      <input type="checkbox" id="think"> 深度思考
+    </label>
     <div class="pill" id="mem" title="四个角色各自的记忆条数">记忆 …</div>
     <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
   </header>
@@ -803,7 +819,10 @@ async function apiClarify(message, model) {
 async function apiAsk(message, slots, model) {
   const r = await fetch("/api/ask", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, slots: slots || {}, model: model || "" })
+    body: JSON.stringify({
+      message, slots: slots || {}, model: model || "",
+      thinking: !!(document.getElementById("think") || {}).checked
+    })
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -839,14 +858,39 @@ function stagesHtml(d) {
           <details class="think"><summary>思考过程（${(d.stages || []).length} 步）</summary><ul class="stages">${st}</ul></details>`;
 }
 
+function traceHtml(d) {
+  const calls = d.calls || [];
+  if (!calls.length) return "";
+  const rows = calls.map((c, i) => {
+    const isLLM = c.kind === "llm";
+    const money = [
+      c.prompt_tokens != null ? "入 " + c.prompt_tokens : "",
+      c.completion_tokens != null ? "出 " + c.completion_tokens : "",
+      c.cost_cny != null ? "¥" + Number(c.cost_cny).toFixed(5) : ""
+    ].filter(Boolean).join(" · ");
+    const body = isLLM
+      ? `<details><summary>看输入（发给模型的原文）</summary><pre>${esc(c.system_preview || "")}\n────\n${esc(c.input_preview || "")}</pre></details>`
+        + `<details><summary>看输出（模型交的原文）</summary><pre>${esc(c.output_preview || "")}</pre></details>`
+        + (c.reasoning ? `<details open><summary>看推理（模型的思考过程）</summary><pre>${esc(c.reasoning)}</pre></details>`
+                       : `<div class="q-w" style="margin:2px 0 0">这次没开思考（勾选右上「深度思考」可看推理）</div>`)
+      : `<details><summary>看详情</summary><pre>${esc(JSON.stringify(c.detail || {}, null, 1))}</pre></details>`;
+    return `<li><div class="tl-h"><b>${i + 1}. ${esc(c.name)}${isLLM && c.model ? "（" + esc(c.model) + "）" : ""}</b>`
+      + `<span>${c.ms}ms${money ? " · " + money : ""}</span></div>${body}</li>`;
+  }).join("");
+  return `<div class="trace"><div class="trace-h">它到底干了什么 —— ${calls.length} 次调用，逐条可展开</div>`
+    + `<ol class="timeline">${rows}</ol></div>`;
+}
+
 function showDoc(d, bubble) {
   LAST_MD = d.md || "";
   renderMd(LAST_MD, TAB);
   bubble.innerHTML = `<p>已生成：<b>${LAST_MD.split("\n").length}</b> 行 · ${d.elapsed_ms}ms</p>`
-    + stagesHtml(d)
+    + stagesHtml(d) + traceHtml(d)
     + (d.llm_error ? `<p class="hint">模型不可用（${esc(d.llm_error)}），已降级为规则拼装。</p>` : "")
-    + (d.kb_gap ? `<p class="hint" style="color:var(--warn)">证据不足：这个领域知识库还没覆盖，
-        已记入优化模型待办（补条目）。下面内容请当作"方向"而不是"结论"。</p>` : "")
+    + (d.kb_gap ? `<p class="hint" style="color:var(--warn)">证据不足（引用率 ${Math.round(((d.cite||{}).ratio||0)*100)}%）：
+        这个领域知识库还没覆盖，已记入优化模型待办。下面内容请当作"方向"而不是"结论"。</p>`
+        + `<details class="think"><summary>看哪几句没来源（共 ${((d.cite||{}).unsourced||[]).length} 句）</summary>
+             <pre>${esc(((d.cite||{}).unsourced||[]).slice(0,6).join("\n"))}</pre></details>` : "")
     + `<p class="hint">右侧可切页签、复制或下载 .md。</p>`
     + `<div class="sup">
          <div class="sup-h">这是底稿 —— 要补什么、改哪里，你说了算（AI 不替你定）</div>

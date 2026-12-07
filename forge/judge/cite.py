@@ -44,6 +44,10 @@ def _is_technical(line: str) -> bool:
         return False
     if s.startswith(ALLOW_PREFIX):
         return False
+    # ★ 口径：**提问不是断言**，不该要求来源。
+    #   （模型在缺参数时反问用户，是正确行为，不该被引用闸门判红）
+    if s.endswith("?") or s.endswith("？"):
+        return False
     # 含数字/单位/器件名/规则词的，一律视为技术断言
     return bool(re.search(r"\d|Ω|µ|μ|mm|V|mA|Hz|dB|IPC|ERC|DRC|阻抗|回流|串扰|去耦|线宽|上拉", s))
 
