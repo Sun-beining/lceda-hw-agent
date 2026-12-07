@@ -34,6 +34,20 @@ from . import kb, memory
 from .calc import basic as calc
 from .judge import cite, reuse
 
+def _env(name: str) -> str:
+    """读环境变量；进程里没有就回读 Windows 用户级设置（setx 之后老进程读不到）。"""
+    v = os.environ.get(name)
+    if v:
+        return v
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            val, _ = winreg.QueryValueEx(k, name)
+            return str(val or "")
+    except Exception:                                     # noqa: BLE001
+        return ""
+
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 
@@ -147,7 +161,7 @@ def all_models() -> List[Dict]:
     """把所有厂商的模型摊平，标出是否已配 key、是否免费。"""
     out = []
     for pv in PROVIDERS:
-        has = bool(os.environ.get(pv["env"]))
+        has = bool(_env(pv["env"]))
         for m in pv["models"]:
             out.append({"id": m["id"], "label": "%s · %s" % (pv["name"], m["label"]),
                         "provider": pv["id"], "provider_name": pv["name"],
@@ -172,13 +186,25 @@ def _price_of(model_id: str) -> Dict[str, float]:
     return {"in": 1, "out": 2}
 
 
+# ★ 2026-12-07 实测：有 key ≠ key 能用。当时四家里只有 deepseek 与智谱通过，
+#   硅基流动 401（token invalid）、阿里 403（未开通额度）、混元 401（key 类型不对）。
+#   所以这里按"已验证通过"的优先级挑**另一家**，别拿坏 key 当独立审查。
+VERIFIED_OTHER = ["zhipu", "siliconflow", "dashscope", "hunyuan"]
+
+
 def pick_role_models() -> Dict[str, str]:
-    """四个角色各用什么模型。设计原则：检查模型**不用**指导模型那家（独立审查）。"""
+    """四个角色各用什么模型。原则：检查模型**不用**指导模型那家（独立审查）。"""
     ready = [m for m in all_models() if m["has_key"]]
     if not ready:
         return {}
     guide = next((m["id"] for m in ready if m["provider"] == "deepseek"), ready[0]["id"])
-    other = next((m for m in ready if m["provider"] != (_provider_of(guide) or {}).get("id")), None)
+    other = None
+    for pid in VERIFIED_OTHER:
+        cand = next((m for m in ready if m["provider"] == pid and m.get("free")), None) \
+            or next((m for m in ready if m["provider"] == pid), None)
+        if cand:
+            other = cand
+            break
     checker = other["id"] if other else guide
     optim = other["id"] if other else guide
     return {"guide": guide, "executor": guide, "checker": checker, "optimizer": optim}
@@ -188,7 +214,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
          thinking: bool = False, max_tokens: int = 4096) -> tuple:
     """调 DeepSeek。返回 (text, model, error)。没有 key 就直接返回错误，不假装。"""
     pv = _provider_of(model) if model else PROVIDERS[0]
-    key = os.environ.get((pv or {}).get("env", "DEEPSEEK_API_KEY"), "").strip()
+    key = _env((pv or {}).get("env", "DEEPSEEK_API_KEY")).strip()
     if not key:
         return "", "", "NO_KEY(%s)" % (pv or {}).get("env", "?")
     base = (pv or {}).get("base", "https://api.deepseek.com")
@@ -199,8 +225,9 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         "max_tokens": max_tokens,
         # ★ 官方文档：thinking 默认开启(effort=high)；交付物要的是答案不是 CoT，
         #   所以文档生成显式关闭；thinking 模式下 temperature 无效，故只在非思考时设。
-        "thinking": {"type": "enabled" if thinking else "disabled"},
     }
+    if (pv or {}).get("id") == "deepseek":
+        payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
     if not thinking:
         payload["temperature"] = 0.2
     body = json.dumps(payload).encode("utf-8")
@@ -698,7 +725,7 @@ class Handler(BaseHTTPRequestHandler):
             self._file(WEB / "index.html")
         elif p == "/api/health":
             self._json({"ok": True, "kb": len(kb.load()), "calc": len(calc.ALL),
-                        "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY")),
+                        "llm_key": bool(_env("DEEPSEEK_API_KEY")),
                         "slots": len(SLOTS)})
         elif p == "/api/models":
             self._json({"models": all_models(), "roles": pick_role_models(),
@@ -773,7 +800,7 @@ def main(argv=None) -> int:
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print("  Forge 服务已启动： http://%s:%d" % (a.host, a.port))
     print("  知识库 %d 条 · 计算器 %d 支 · 模型 key %s"
-          % (len(kb.load()), len(calc.ALL), "有" if os.environ.get("DEEPSEEK_API_KEY") else "无（将降级）"))
+          % (len(kb.load()), len(calc.ALL), "有" if _env("DEEPSEEK_API_KEY") else "无（将降级）"))
     print("  记忆：%s" % memory.stats())
     try:
         srv.serve_forever()
