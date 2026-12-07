@@ -17,6 +17,7 @@ from . import kb
 from .calc import basic as calc
 from .core.loop import Budget, Loop, Step
 from .judge import reuse as reuse_mod
+from .roles import ROLES, matrix as cap_matrix
 from .judge.gates import GATES
 from .tools import eda as _eda          # noqa: F401  （import 即注册）
 from .tools.base import REGISTRY, audit
@@ -172,6 +173,53 @@ def cmd_reuse(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_roles(args) -> int:
+    print("=" * 68)
+    print("  四个角色：职责 / 可用 / 禁止 / 交付")
+    print("=" * 68)
+    for r in ROLES.values():
+        print(r.card())
+    print("─" * 66)
+    print("  能力矩阵（✔ 允许 · ✘ 明确禁止 · · 未授权）")
+    caps = [("kb.search", "查知识"), ("kb.write", "写经验"), ("calc.*", "算数"),
+            ("reuse.plan", "查复用"), ("tools.eda.*", "调EDA"), ("gates.run", "跑判据"),
+            ("cite.check", "查引用"), ("watch.start", "监控"),
+            ("tool.propose", "提工具"), ("gate.tighten", "收紧判据"), ("gate.relax", "放宽判据")]
+    print("  %-10s" % "角色" + "".join("%-9s" % l for _, l in caps))
+    for row in cap_matrix():
+        print("  %-10s" % row["role"] + "".join("%-9s" % row["caps"][c] for c, _ in caps))
+    return 0
+
+
+def cmd_demo(args) -> int:
+    from .roles import runtime
+    res = runtime.run(args.task, slots={"layers": "4 层", "current": "< 300mA"},
+                      defect=not args.clean, task_id="T-DEMO")
+    print("=" * 68)
+    print("  四模型协同演示：%s" % args.task)
+    print("=" * 68)
+    sp = res.spec
+    print("  ① 指导：验收 %d 条 · 未知 %d 项 · 复用结论 %s"
+          % (len(sp["accept_criteria"]), len(sp["unknowns"]), sp["reuse"]["verdict"]))
+    for r in sp["kb_hits"]:
+        print("     知识：%s %s" % (r["id"], r["title"]))
+    print("  ② 执行：产出 trace %d 步" % len(res.rounds[0]["gates"]) if False else
+          "  ② 执行：按 TaskSpec 跑工具并交证据")
+    print("  ③ 检查：")
+    for i, v in enumerate(res.rounds, 1):
+        print("     第 %d 轮：%s（%s）" % (i, v["verdict"], v["report_human"]["headline"]))
+        for p in v["prescriptions"]:
+            print("       处方：%s" % p)
+    print("  ④ 优化：经验 %d 条" % len(res.lessons))
+    for l in res.lessons:
+        print("       · %s → %s" % (l["symptom"][:40], l["fix"]))
+    print()
+    print("  状态机：%s" % " → ".join(res.state_path))
+    print("  消息总线：%s" % " ".join("%s→%s:%s" % (m["from"], m["to"], m["kind"]) for m in res.bus_trace))
+    print("  ==> %s" % res.final)
+    return 0 if res.final == "PASS" else 1
+
+
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="forge", description="铸板 Forge · 端到端硬件开发 Agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -202,6 +250,14 @@ def main(argv: List[str] | None = None) -> int:
     p6.add_argument("task")
     p6.add_argument("--reason", default="", help="选 build 时必填：为什么不能复用")
     p6.set_defaults(func=cmd_reuse)
+
+    p7 = sub.add_parser("roles", help="打印四个角色的职责与能力矩阵")
+    p7.set_defaults(func=cmd_roles)
+
+    p8 = sub.add_parser("demo", help="跑一次四模型协同（确定性策略，未接大模型）")
+    p8.add_argument("--task", default="把 case1 的原理图检查一遍并修好")
+    p8.add_argument("--clean", action="store_true", help="不注入故障（应一轮通过）")
+    p8.set_defaults(func=cmd_demo)
 
     args = ap.parse_args(argv)
     return args.func(args)

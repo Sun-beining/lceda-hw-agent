@@ -124,6 +124,51 @@ ok("G-S0-01 已注册到判据表", any(g.id == "G-S0-01" for g in GATES))
 
 print()
 print("=" * 66)
+print("  [5] 四模型接入：角色卡 / 能力矩阵 / 越权拦截 / 协同闭环")
+print("=" * 66)
+from forge.roles import ROLES, allowed, denied    # noqa: E402
+from forge.roles.bus import Bus, Message, PermissionDenied  # noqa: E402
+from forge.roles import runtime                  # noqa: E402
+
+ok("四个角色都在", set(ROLES) == {"guide", "executor", "checker", "optimizer"}, list(ROLES))
+ok("执行模型不能跑判据（不能自评）", denied("executor", "gates.run"))
+ok("检查模型不能改工程（保持独立）", denied("checker", "project.write"))
+ok("优化模型可写经验、但不可放宽判据",
+   allowed("optimizer", "kb.write") and denied("optimizer", "gate.relax"))
+ok("任何角色都不许放宽判据", all(denied(r, "gate.relax") for r in ROLES),
+   [r for r in ROLES if not denied(r, "gate.relax")])
+ok("指导模型能用知识库/计算器/复用检查",
+   allowed("guide", "kb.search") and allowed("guide", "calc.trace_width_ipc2221")
+   and allowed("guide", "reuse.plan"))
+
+b = Bus()
+try:
+    b.send(Message("VERDICT", "executor", {"x": 1}))
+    ok("执行模型发 VERDICT → 应被拒", False)
+except PermissionDenied:
+    ok("执行模型发 VERDICT → 被拒", True)
+try:
+    b.call("executor", "gates.run", lambda: 1)
+    ok("执行模型调 gates.run → 应被拒", False)
+except PermissionDenied:
+    ok("执行模型调 gates.run → 被拒", True)
+
+r1 = runtime.run("检查 case1 并修好", defect=True)
+ok("注入故障 → 第 1 轮 REWORK", r1.rounds[0]["verdict"] == "REWORK", r1.rounds[0]["verdict"])
+ok("第 2 轮 PASS", r1.final == "PASS", r1.final)
+ok("状态机走过 REWORK 并落到 DONE",
+   "REWORK" in r1.state_path and r1.state_path[-1] == "DONE", r1.state_path)
+ok("优化模型沉淀了经验", len(r1.lessons) > 0, len(r1.lessons))
+ok("总线出现 LESSON 与 TOOL_PROPOSAL",
+   any(m["kind"] == "LESSON" for m in r1.bus_trace)
+   and any(m["kind"] == "TOOL_PROPOSAL" for m in r1.bus_trace))
+
+r2 = runtime.run("检查 case1 并修好", defect=False)
+ok("干净状态 → 一轮 PASS（不打回）",
+   len(r2.rounds) == 1 and r2.final == "PASS", r2.state_path)
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

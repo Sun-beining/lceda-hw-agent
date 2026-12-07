@@ -91,6 +91,19 @@ python -m forge run --requirement "一块锂电池供电的 555 呼吸灯板，T
 
 ---
 
+## 四个模型已接入（可跑）
+
+```bash
+python -m forge roles   # 四张角色卡 + 能力矩阵（谁能用什么，一览）
+python -m forge demo    # 注入故障 → 检查打回 → 执行修好 → 优化沉淀经验
+```
+
+权限是**代码**不是建议：执行模型调 `gates.run` 会当场 `PermissionDenied`；
+任何角色都不能 `gate.relax`（放宽判据）。
+详见 [`docs/四模型接入_角色卡与能力矩阵.md`](docs/四模型接入_角色卡与能力矩阵.md)。
+
+---
+
 ## 四模型架构（指导 / 执行 / 检查 / 优化）
 
 完整设计见 [`docs/系统设计_四模型架构.md`](docs/系统设计_四模型架构.md)：职责边界、协作流程、
