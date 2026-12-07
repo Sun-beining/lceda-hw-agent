@@ -13,6 +13,8 @@ import argparse
 import sys
 from typing import Any, Dict, List
 
+from . import kb
+from .calc import basic as calc
 from .core.loop import Budget, Loop, Step
 from .judge.gates import GATES
 from .tools import eda as _eda          # noqa: F401  （import 即注册）
@@ -39,6 +41,10 @@ def cmd_check(args) -> int:
     print("  判据 %d 条：" % len(GATES))
     for g in GATES:
         print("    %-10s [%s/%s] %s" % (g.id, g.stage, g.kind, g.title))
+
+    print()
+    print("  知识库 %d 条：%s" % (len(kb.load()), kb.stats()))
+    print("  计算器 %d 个：%s" % (len(calc.ALL), ", ".join(sorted(calc.ALL))))
 
     print()
     problems = sum(len(v) for v in bad.values())
@@ -99,6 +105,52 @@ def cmd_run(args) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_kb(args) -> int:
+    hits = kb.search(args.query, args.k)
+    if not hits:
+        print("  没有命中。换关键词，或往 forge/kb/entries.json 里补条目。")
+        return 1
+    for e in hits:
+        ev = e.get("evidence") or {}
+        print("  [%s] %s  (score %s)" % (e["id"], e["title"], e.get("_score")))
+        print("       %s" % e["claim"])
+        print("       适用：%s" % e["when"])
+        print("       依据：%s · %s · 可信度 %s" % (ev.get("source"), ev.get("locator"), ev.get("confidence")))
+        if e.get("calc"):
+            print("       可算：%s" % e["calc"])
+        print()
+    return 0
+
+
+def cmd_calc(args) -> int:
+    fn = calc.ALL.get(args.name)
+    if not fn:
+        print("  没有这个计算器。可用：%s" % ", ".join(sorted(calc.ALL)))
+        return 2
+    kwargs = {}
+    for pair in args.pairs:
+        if "=" not in pair:
+            print("  参数格式应为 key=value：%s" % pair)
+            return 2
+        k, v = pair.split("=", 1)
+        try:
+            kwargs[k] = float(v)
+        except ValueError:
+            kwargs[k] = (v.lower() == "true") if v.lower() in ("true", "false") else v
+    try:
+        r = fn(**kwargs)
+    except TypeError as e:
+        print("  参数不对：%s" % e)
+        return 2
+    print("  %s = %s %s" % (args.name, r["value"], r["unit"]))
+    print("  公式：%s" % r["formula"])
+    print("  输入：%s" % r["inputs"])
+    for a in r["assumptions"]:
+        print("  前提：%s" % a)
+    print("  依据：%s" % r["source"])
+    return 0
+
+
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="forge", description="铸板 Forge · 端到端硬件开发 Agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -114,6 +166,16 @@ def main(argv: List[str] | None = None) -> int:
     p3.add_argument("--case", default="case1_555")
     p3.add_argument("--clean", action="store_true", help="用干净上下文（判据应全绿）")
     p3.set_defaults(func=cmd_run)
+
+    p4 = sub.add_parser("kb", help="检索知识库（带出处）")
+    p4.add_argument("query")
+    p4.add_argument("-k", type=int, default=3)
+    p4.set_defaults(func=cmd_kb)
+
+    p5 = sub.add_parser("calc", help="跑计算器（数字不靠模型编）")
+    p5.add_argument("name")
+    p5.add_argument("pairs", nargs="*", help="key=value 形式的输入")
+    p5.set_defaults(func=cmd_calc)
 
     args = ap.parse_args(argv)
     return args.func(args)

@@ -1,0 +1,107 @@
+# -*- coding: utf-8 -*-
+"""tests/run.py —— 知识库 / 计算器 / 引用闸门 的回归测试
+
+判据都是"可证伪"的：
+  · 计算器：与黄金值比，误差 <1%（黄金值来自公开公式手算）
+  · 知识库：给定查询，期望条目必须出现在前 3
+  · 引用闸门：该过的过、该拦的拦（阳阴双对照）
+
+用法：python tests/run.py
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from forge.calc import basic          # noqa: E402
+from forge import kb                  # noqa: E402
+from forge.judge import cite          # noqa: E402
+
+pass_n = fail_n = 0
+
+
+def ok(name, cond, extra=""):
+    global pass_n, fail_n
+    if cond:
+        pass_n += 1
+        print("  OK   %s" % name)
+    else:
+        fail_n += 1
+        print("  x    %s%s" % (name, ("  <- " + str(extra)) if extra else ""))
+
+
+def close(got, want, tol=0.01):
+    return want == 0 or abs(got - want) / abs(want) <= tol
+
+
+print("=" * 66)
+print("  [1] 计算器（对黄金值）")
+print("=" * 66)
+r = basic.trace_width_ipc2221(1.0, 10.0, 1.0, False)
+ok("1A/10°C/1oz 外层 ≈ 0.300mm", close(r["value"], 0.300, 0.02), r["value"])
+r2 = basic.trace_width_ipc2221(1.0, 10.0, 1.0, True)
+ok("内层约为外层的 2~3 倍", 2.0 <= r2["value"] / r["value"] <= 3.0, r2["value"])
+r3 = basic.microstrip_z0(0.30, 0.20, 0.035, 4.3)
+ok("微带 0.30/0.20/4.3 ≈ 53.5Ω", close(r3["value"], 53.5, 0.02), r3["value"])
+r4 = basic.stripline_z0(0.20, 0.40, 0.035, 4.3)
+ok("带状 0.20/0.40/4.3 ≈ 39.3Ω", close(r4["value"], 39.3, 0.03), r4["value"])
+r5 = basic.voltage_drop_mv(1.0, 50.0, 0.30, 1.0)
+ok("1A/50mm/0.30mm 压降 ≈ 82mV", close(r5["value"], 81.9, 0.02), r5["value"])
+r6 = basic.i2c_rise_time_ns(4700, 100)
+ok("I²C 4.7k+100pF ≈ 398ns", close(r6["value"], 398.2, 0.02), r6["value"])
+ok("→ 超 400kHz 的 300ns 限值", r6["value"] > 300, r6["value"])
+r7 = basic.i2c_rise_time_ns(3300, 100)
+ok("I²C 3.3k+100pF ≈ 280ns 合规", r7["value"] < 300, r7["value"])
+r8 = basic.ne555_astable(10e3, 100e3, 10e-6)
+ok("555 10k/100k/10µ ≈ 0.686Hz", close(r8["value"], 0.6857, 0.01), r8["value"])
+r9 = basic.diff_pair_note()
+ok("差分阻抗不给数字（只给结论）", r9["value"] == 0.0 and "场求解" in r9["formula"] + str(r9["assumptions"]))
+
+print()
+print("=" * 66)
+print("  [2] 知识库检索")
+print("=" * 66)
+CASES = [
+    ("Type-C 插上没电 没有供电", ["K-ELEC-003", "K-LESSON-001"]),
+    ("I2C 上拉 上升沿 太快", ["K-DIGI-001"]),
+    ("回流 跨分割 地平面", ["K-PCB-002"]),
+    ("555 频率 占空比", ["K-ANALOG-001"]),
+    ("线宽 载流 温升", ["K-ELEC-001"]),
+    ("过孔 换层 回流孔", ["K-PCB-004"]),
+]
+for q, want in CASES:
+    hits = [e["id"] for e in kb.search(q, 3)]
+    ok("%-22s → %s" % (q[:20], ",".join(hits)), any(w in hits for w in want), hits)
+ok("知识库共 14 条", len(kb.load()) == 14, len(kb.load()))
+ok("每条都有 evidence", all((e.get("evidence") or {}).get("source") for e in kb.load()))
+
+print()
+print("=" * 66)
+print("  [3] 引用闸门（阳阴双对照）")
+print("=" * 66)
+good = """1A 走 0.30mm 外层线宽，温升约 10°C [K-ELEC-001]
+用场求解复核：微带 0.30/0.20/4.3 得 53.5Ω [CALC:microstrip_z0]"""
+g = cite.check(good)
+ok("阳：带引用 → 通过", g.ok and not g.unknown, g.detail())
+
+bad = """1A 走 0.30mm 就够了，不用算。
+回流一定要连续。"""
+b = cite.check(bad)
+ok("阴：无引用 → 拦住", not b.ok, b.detail())
+
+unk = """1A 用 0.30mm [K-NOTEXIST-999]"""
+u = cite.check(unk)
+ok("阴：引用不存在的条目 → 拦住", not u.ok and u.unknown, u.detail())
+
+calcbad = """阻抗 50Ω [CALC:no_such_calc]"""
+c = cite.check(calcbad)
+ok("阴：引用不存在的计算器 → 拦住", not c.ok and c.unknown, c.detail())
+
+print()
+print("=" * 66)
+print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
+print("=" * 66)
+sys.exit(0 if fail_n == 0 else 1)

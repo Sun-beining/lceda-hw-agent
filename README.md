@@ -113,6 +113,23 @@ node web/test_generator.js --dump   # 额外导出示例到 docs/
 
 ---
 
+## 知识库 · 经验库 · 计算器（反幻觉的三根柱子）
+
+```bash
+python -m forge kb "Type-C 插上没电"            # 检索知识库（带出处/适用条件/反例）
+python -m forge calc trace_width_ipc2221 current_a=1 delta_t_qc=10   # 数字由函数算，不由模型编
+python tests/run.py                              # 22 条断言：计算器黄金值 + 检索 + 引用闸门
+```
+
+- **知识库** `forge/kb/entries.json`：14 条，每条带 `claim / when / why / evidence / counter_example`
+- **经验库**：`K-LESSON-*` 专门放我们踩过的坑（CC 漏下拉 / 网络标号重复 / 3.3V≠来源）
+- **计算器** `forge/calc/`：7 支，带公式、前提、黄金值；差分阻抗**故意不给数字**
+- **引用闸门** `forge/judge/cite.py`：技术性断言必须挂 `[K-xxx]` 或 `[CALC:name]`，否则判不过
+
+设计与取舍见 [`docs/知识库_经验库_计算器.md`](docs/知识库_经验库_计算器.md)。
+
+---
+
 ## 骨架已就位（v0.1）
 
 ```bash
