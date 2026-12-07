@@ -1,0 +1,16 @@
+[project]
+name = "forge"
+version = "0.1.0"
+description = "铸板 Forge · 端到端硬件开发 Agent（嘉立创EDA AI 工具生态热身赛）"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+forge = "forge.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["forge*"]

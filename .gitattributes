@@ -1,0 +1,13 @@
+# 统一换行：仓库里一律 LF，检出时 Windows 也保持 LF，避免"没改却显示改动"
+* text=auto eol=lf
+
+# 二进制/生成物（Git 不做文本 diff）
+*.png binary
+*.jpg binary
+*.pdf binary
+*.bundle binary
+
+# 设计工程文件：文本但极长，diff 无意义，缩短 blame 噪音
+*.esch2 -diff
+*.epcb2 -diff
+*.eprj3 -diff
