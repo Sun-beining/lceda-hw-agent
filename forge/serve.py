@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -85,13 +86,19 @@ def _stage(name: str, t0: float, **extra) -> Dict:
 
 # ───────────────────────────── LLM ─────────────────────────────
 
-def _llm(system: str, user: str, timeout: int = 90) -> tuple:
+MODELS = [
+    {"id": "deepseek-chat", "label": "DeepSeek Chat · 快", "role": "指导/组织"},
+    {"id": "deepseek-reasoner", "label": "DeepSeek R1 · 想得久", "role": "指导/组织"},
+]
+
+
+def _llm(system: str, user: str, timeout: int = 90, model: str = "") -> tuple:
     """调 DeepSeek。返回 (text, model, error)。没有 key 就直接返回错误，不假装。"""
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         return "", "", "NO_KEY"
     body = json.dumps({
-        "model": "deepseek-chat",
+        "model": model or "deepseek-chat",
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
         "temperature": 0.2,
@@ -108,6 +115,85 @@ def _llm(system: str, user: str, timeout: int = 90) -> tuple:
         return "", "", "HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))
     except Exception as e:                                    # noqa: BLE001
         return "", "", "%s: %s" % (type(e).__name__, str(e)[:160])
+
+
+CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 需求沟通阶段。
+用户会给一句产品需求。你要找出：**必须先确认、否则设计一定会做错的参数**。
+
+硬规则：
+1. 只问真正影响设计的：供电架构、电流量级、层数与是否需要控阻抗、接口电平、热/散热、结构尺寸、认证与成本边界。
+2. **不要问需求里已经写明的**。如果需求写"锂电池供电"，就别再问"电从哪来"。
+3. 3~6 个，宁少不滥；每问都必须能说出"不确认会导致什么具体的错"。
+4. 每个问题给 2~4 个候选答案，最后一个通常是"还没定"。
+5. 只输出 JSON，不要任何解释文字：
+{"questions":[{"key":"英文短键","q":"问题","why":"为什么要问","impact":"不确认会怎样","opts":["选项1","选项2"]}]}
+"""
+
+
+def _parse_json_loose(text: str) -> Optional[Dict]:
+    """模型有时会包 ```json ... ```，这里容错提取第一个 JSON 对象。"""
+    t = text.strip()
+    if "```" in t:
+        t = re.sub(r"^.*?```(?:json)?", "", t, flags=re.S)
+        t = t.split("```")[0]
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        return json.loads(t[i:j + 1])
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def clarify(message: str, model: str = "") -> Dict:
+    """**动态追问**：问题由模型读需求后生成，不是固定清单。
+
+    失败时（无 key / JSON 不合法 / 数量不合理）才回退到内置清单，
+    并且在返回里明确标 fallback=True —— 不让"模板"冒充"理解"。
+    """
+    t0 = time.time()
+    md, used, err = _llm(CLARIFY_SYSTEM, "需求：%s" % message, timeout=90, model=model)
+    if err:
+        return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
+                "fallback": True, "llm_error": err, "model": "",
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+
+    d = _parse_json_loose(md)
+    qs = (d or {}).get("questions") or []
+    ok = (isinstance(qs, list) and 2 <= len(qs) <= 8
+          and all(isinstance(q.get("q"), str) and q.get("q") for q in qs)
+          and all(isinstance(q.get("opts"), list) and len(q["opts"]) >= 2 for q in qs))
+    if not ok:
+        # 一次修补：要求只输出 JSON
+        md2, _, err2 = _llm(CLARIFY_SYSTEM + "\n上次输出不是合法 JSON，请只输出 JSON 对象。",
+                            "需求：%s" % message, timeout=90, model=model)
+        d2 = _parse_json_loose(md2)
+        qs2 = (d2 or {}).get("questions") or []
+        if isinstance(qs2, list) and 2 <= len(qs2) <= 8:
+            qs, ok = qs2, True
+    if not ok:
+        return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
+                "fallback": True, "llm_error": "JSON 不合法/数量不合理",
+                "model": used, "elapsed_ms": int((time.time() - t0) * 1000)}
+
+    out = []
+    for i, q in enumerate(qs[:8]):
+        out.append({
+            "k": str(q.get("key") or ("q%d" % i)),
+            "name": str(q.get("q") or "")[:40],
+            "q": str(q.get("q") or ""),
+            "why": str(q.get("why") or ""),
+            "impact": str(q.get("impact") or ""),
+            "opts": [str(o) for o in q.get("opts")][:5],
+            "gate": "",
+        })
+    return {"kind": "ask", "questions": out, "dynamic": True, "fallback": False,
+            "model": used, "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+def _slot_fallback(message: str) -> List[Dict]:
+    """兜底：内置 5 槽位（只在模型不可用时用，且会被标 fallback）。"""
+    return [dict(s, impact="") for s in missing_slots(message, {})] or [dict(s, impact="") for s in SLOTS]
 
 
 def _system_prompt() -> str:
@@ -153,7 +239,7 @@ def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
 
 # ───────────────────────────── 业务流程 ─────────────────────────────
 
-def ask(message: str, slots: Dict[str, str]) -> Dict:
+def ask(message: str, slots: Dict[str, str], model: str = "") -> Dict:
     t_all = time.time()
     stages: List[Dict] = []
 
@@ -176,9 +262,9 @@ def ask(message: str, slots: Dict[str, str]) -> Dict:
                 "thinking": False}
 
     t = time.time()
-    md, model, err = _llm(_system_prompt(), _user_prompt(message, slots, entries))
-    stages.append(_stage("模型组织（DeepSeek）" if not err else "模型不可用，降级为规则拼装",
-                         t, model=model or "-", error=err or ""))
+    md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries), model=model)
+    stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
+                         t, model=used or "-", error=err or ""))
 
     if err:
         md = _fallback_md(message, slots, entries)
@@ -199,7 +285,7 @@ def ask(message: str, slots: Dict[str, str]) -> Dict:
                 md, c = md2, c2
     stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
 
-    return {"kind": "doc", "md": md, "model": model,
+    return {"kind": "doc", "md": md, "model": used,
             "cite": c.detail(), "stages": stages,
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
@@ -257,6 +343,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "kb": len(kb.load()), "calc": len(calc.ALL),
                         "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY")),
                         "slots": len(SLOTS)})
+        elif p == "/api/models":
+            self._json({"models": MODELS, "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY"))})
         elif p == "/api/slots":
             self._json({"slots": SLOTS})
         elif p == "/api/kb":
@@ -266,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path.split("?")[0] != "/api/ask":
+        route = self.path.split("?")[0]
+        if route not in ("/api/ask", "/api/clarify"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -280,7 +369,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "empty message"}, 400)
             return
         try:
-            self._json(ask(msg, body.get("slots") or {}))
+            mdl = body.get("model") or ""
+            if route == "/api/clarify":
+                self._json(clarify(msg, mdl))
+            else:
+                self._json(ask(msg, body.get("slots") or {}, mdl))
         except Exception as e:                                # noqa: BLE001
             self._json({"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, 500)
 

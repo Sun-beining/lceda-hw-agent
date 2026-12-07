@@ -28,9 +28,14 @@
         display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px;letter-spacing:.5px}
   .brand{font-weight:650; letter-spacing:.2px}
   .brand small{display:block;font-weight:400;color:var(--muted);font-size:12px;letter-spacing:0}
-  .pill{margin-left:auto; font-size:12px; color:var(--accent-ink); background:var(--accent-2);
+  .pill{ font-size:12px; color:var(--accent-ink); background:var(--accent-2);
         border:1px solid #cdeee8; padding:4px 10px; border-radius:999px; display:flex; align-items:center; gap:6px}
   .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+  .pick{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-2);margin-left:auto}
+  .pick label{color:var(--muted)}
+  .pick select{border:1px solid var(--line-strong);background:#fff;color:var(--ink);
+               border-radius:8px;padding:4px 8px;font:inherit;font-size:12.5px;cursor:pointer}
+  .pick select:focus{outline:none;border-color:var(--accent)}
 
   /* ── layout ── */
   main{flex:1; display:grid; grid-template-columns:minmax(360px,1fr) minmax(420px,1.15fr); gap:16px; min-height:0}
@@ -160,6 +165,10 @@
   <header>
     <div class="mark">铸</div>
     <div class="brand">铸板 Forge<small>原理图设计助手 · 输出设计指导文件</small></div>
+    <div class="pick" id="pick" style="display:none">
+      <label>指导模型</label>
+      <select id="model"></select>
+    </div>
     <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
   </header>
 
@@ -431,19 +440,24 @@ function evaluateSpec(v) {
   return { ok: true, why: "存在性表述（有/没有可判）" };
 }
 
-function askHtml(missing) {
-  const qs = missing.map((s, i) => `
+function askHtml(qs, meta) {
+  meta = meta || {};
+  const head = meta.dynamic
+    ? `<b>${qs.length}</b> 个待确认项 —— <span style="color:var(--muted);font-weight:400">由模型读你的需求后现场生成，不是固定清单</span>`
+    : `<b>${qs.length}</b> 个待确认项 <span class="tag">兜底清单（模型不可用）</span>`;
+  const body = qs.map((s, i) => `
     <div class="q" data-k="${s.k}">
-      <div class="q-t">${i + 1}. ${s.name} —— ${s.q}</div>
-      <div class="q-w">为什么问：${s.why}${s.gate ? `　<span class="tag">${s.gate}</span>` : ""}</div>
+      <div class="q-t">${i + 1}. ${esc(s.q || s.name)}</div>
+      ${s.why ? `<div class="q-w">为什么要问：${esc(s.why)}</div>` : ""}
+      ${s.impact ? `<div class="q-w">不确认会怎样：${esc(s.impact)}</div>` : ""}
       <div class="opts">
-        ${s.opts.map(o => `<label class="opt"><input type="radio" name="${s.k}" value="${o}"><span>${o}</span></label>`).join("")}
+        ${(s.opts || []).map(o => `<label class="opt"><input type="radio" name="${s.k}" value="${esc(o)}"><span>${esc(o)}</span></label>`).join("")}
       </div>
     </div>`).join("");
   return `
     <div class="ask">
-      <div class="ask-h">先确认 <b>${missing.length}</b> 个参数 —— <span style="color:var(--muted);font-weight:400">每个都会改变结论，缺了就只能是「方向」</span></div>
-      ${qs}
+      <div class="ask-h">${head}</div>
+      ${body}
       <div class="ask-f">
         <button class="send" id="askOk">确认并生成</button>
         <button class="ghost" id="askSkip">这些先跳过（结论会标不确定）</button>
@@ -726,6 +740,12 @@ const SERVED = location.protocol.indexOf("http") === 0;
   const el = document.getElementById("mode");
   if (!el) return;
   if (!SERVED) { el.innerHTML = '<span class="dot"></span>本地规则模式 · 无后端'; el.title = "双击 HTML 打开时无法调用后端"; return; }
+  fetch("/api/models").then(r => r.json()).then(m => {
+    const sel = document.getElementById("model"), box = document.getElementById("pick");
+    if (!sel || !m.models) return;
+    sel.innerHTML = m.models.map(x => `<option value="${x.id}">${x.label}</option>`).join("");
+    box.style.display = "flex";
+  }).catch(() => {});
   fetch("/api/health").then(r => r.json()).then(h => {
     el.innerHTML = '<span class="dot"></span>已连后端 · 知识库 ' + h.kb + ' 条 · 计算器 ' + h.calc + ' 支'
       + (h.llm_key ? ' · 模型在线' : ' · 无模型 key（将降级）');
@@ -733,10 +753,19 @@ const SERVED = location.protocol.indexOf("http") === 0;
 })();
 let LAST_MD = "";
 
-async function apiAsk(message, slots) {
+async function apiClarify(message, model) {
+  const r = await fetch("/api/clarify", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, model: model || "" })
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
+}
+
+async function apiAsk(message, slots, model) {
   const r = await fetch("/api/ask", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, slots: slots || {} })
+    body: JSON.stringify({ message, slots: slots || {}, model: model || "" })
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -761,7 +790,9 @@ function stagesHtml(d) {
   const c = d.cite || {};
   const badge = c.ok === true ? `<span class="ok">引用 ${Math.round((c.ratio || 0) * 100)}% · ${ (c.tags||[]).length } 个来源</span>`
     : c.ok === false ? `<span class="no">引用不足 ${Math.round((c.ratio || 0) * 100)}%</span>` : `<span class="no">未校验</span>`;
-  return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${badge}</div>
+  const dyn = d.dynamic === true ? '<span class="ok">模型生成的追问</span>'
+    : d.dynamic === false ? '<span class="no">兜底清单</span>' : "";
+  return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${badge} ${dyn}</div>
           <details class="think"><summary>思考过程（${(d.stages || []).length} 步）</summary><ul class="stages">${st}</ul></details>`;
 }
 
@@ -784,26 +815,31 @@ async function generate(req) {
 
   if (SERVED) {
     try {
-      const d = await apiAsk(req, {});
+      const mdl = (document.getElementById("model") || {}).value || "";
+      const d = await apiClarify(req, mdl);
       tk.stop();
-      if (d.kind === "ask") {
-        bubble.innerHTML = `<p>需求里有 <b>${d.questions.length}</b> 个关键参数没提到 —— 先说清这几个，我再出文件。</p>`
-          + stagesHtml(d) + askHtml(d.questions);
+      if (d.kind === "ask" && d.questions && d.questions.length) {
+        bubble.innerHTML = stagesHtml(d)
+          + `<p><b>${d.questions.length}</b> 个参数会改变结论 —— 先定这些。</p>`
+          + askHtml(d.questions, { dynamic: d.dynamic });
         bubble.querySelector("#askOk").onclick = async () => {
           const slots = {};
-          d.questions.forEach(s => {
-            const picked = bubble.querySelector('input[name="' + s.k + '"]:checked');
-            if (picked) slots[s.k] = picked.value;
+          d.questions.forEach(q => {
+            const picked = bubble.querySelector('input[name="' + q.k + '"]:checked');
+            if (picked) slots[q.k] = picked.value;
           });
           bubble.querySelector(".ask").remove();
-          await finishApi(req, slots, bubble);
+          await finishApi(req, slots, bubble, mdl);
         };
         bubble.querySelector("#askSkip").onclick = async () => {
           bubble.querySelector(".ask").remove();
-          await finishApi(req, {}, bubble);
+          await finishApi(req, {}, bubble, mdl);
         };
-      } else {
+      } else if (d.kind === "doc") {
         showDoc(d, bubble);
+      } else {
+        bubble.innerHTML = `<p class="hint">模型没给出有效问题（${esc(d.llm_error || "未知")}），改用兜底清单。</p>`
+          + askHtml(d.questions || [], { dynamic: false });
       }
       send.disabled = false;
       return;
@@ -837,11 +873,11 @@ async function generate(req) {
   }
 }
 
-async function finishApi(req, slots, bubble) {
+async function finishApi(req, slots, bubble, model) {
   const tk = ticker("模型正在写文档（约 10~30 秒），写完会做引用校验");
   bubble.innerHTML = ""; bubble.appendChild(tk);
   try {
-    const d = await apiAsk(req, slots);
+    const d = await apiAsk(req, slots, model || "");
     tk.stop();
     if (d.kind === "ask") {
       bubble.innerHTML = `<p>还差几个参数。</p>` + askHtml(d.questions);
