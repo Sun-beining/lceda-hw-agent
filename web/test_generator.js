@@ -26,6 +26,8 @@ const el = () => ({
 });
 global.document = { getElementById: () => el(), querySelectorAll: () => [], createElement: () => el() };
 global.navigator = { clipboard: { writeText: async () => {} } };
+global.location = { protocol: "file:" };      // 让脚本走"本地规则"分支
+global.fetch = () => Promise.reject(new Error("no backend in test"));
 
 // eslint-disable-next-line no-eval
 eval(m[1]);

@@ -1,0 +1,305 @@
+# -*- coding: utf-8 -*-
+"""forge/serve.py —— 本地服务：让界面真的"想一下"
+
+为什么要这个文件（用户当场点破的两个问题）：
+  「为什么模型反应的这么快？不需要思考吗？」
+  「知识库、经验库和计算器部署到位了吗？」
+
+  诚实的答案是：之前**没有模型在跑**，界面里那份 knowledge 是硬编码的第二份，
+  Python 侧的 14 条知识 / 7 支计算器根本没接进来。420ms 是 setTimeout 装出来的。
+
+这个服务把三件事接上：
+  1. 检索：kb.search（含 K-LESSON 经验库）
+  2. 计算：calc.*（数字由函数算，模型只选不编）
+  3. 思考：DeepSeek（没有 key 时降级为"规则拼装"，并在返回里标明）
+
+启动：
+  python -m forge.serve            # http://127.0.0.1:8777
+  python -m forge.serve --port 9000
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import kb
+from .calc import basic as calc
+from .judge import cite, reuse
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB = ROOT / "web"
+
+# S1 槽位（与 web 侧暂有重复 —— 已登记为技术债，下一步用 /api/slots 下发统一）
+SLOTS = [
+    {"k": "layers", "name": "层数", "q": "这块板做几层？",
+     "opts": ["2 层（成本优先）", "4 层（能控阻抗 + 完整地平面）", "还没定"],
+     "why": "层数直接决定能不能做受控阻抗、有没有完整参考面", "gate": "G-S5-01"},
+    {"k": "current", "name": "最大电流", "q": "最大工作电流大概多少？",
+     "opts": ["< 300mA", "300mA ~ 1A", "1A ~ 2A", "> 2A"],
+     "why": "决定走线宽度、连接器额定、电源方案（LDO 还是 Buck）", "gate": "G-S4-01"},
+    {"k": "supply", "name": "供电来源", "q": "电从哪来？",
+     "opts": ["Type-C", "DC 适配器", "锂电池", "其它/未定"],
+     "why": "决定输入保护、CC 下拉、防反接", "gate": "G-S3-04"},
+    {"k": "size", "name": "板框尺寸", "q": "板框大概多大？",
+     "opts": ["< 20×20mm", "20~50mm 见方", "> 50mm", "还没定"],
+     "why": "决定布局分区与器件密度", "gate": ""},
+    {"k": "hs", "name": "高速信号", "q": "有没有要控阻抗的高速信号？",
+     "opts": ["没有（GPIO/I²C/按键）", "有 USB 2.0", "有其它差分/射频"],
+     "why": "决定是否要叠层 + 阻抗计算（这正是本项目专精的那块）", "gate": "G-S5-02"},
+]
+
+
+def missing_slots(req: str, slots: Dict[str, str]) -> List[Dict]:
+    """能从需求文本读出的就不再问。规则简单但明确，误判可查。"""
+    known = dict(slots)
+    low = req.lower()
+    if not known.get("supply"):
+        if "type-c" in low or "type c" in low:
+            known["supply"] = "Type-C"
+        elif "锂电" in req or "电池" in req:
+            known["supply"] = "锂电池"
+        elif "适配器" in req or "直流" in req:
+            known["supply"] = "DC 适配器"
+    import re
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(m?A)\b", req, re.I)
+    if m and not known.get("current"):
+        known["current"] = m.group(1) + m.group(2).upper()
+    m2 = re.search(r"(\d)\s*层", req)
+    if m2 and not known.get("layers"):
+        known["layers"] = m2.group(1) + " 层"
+    if re.search(r"没有.*(高速|差分|射频)|低速", req) and not known.get("hs"):
+        known["hs"] = "没有（GPIO/I²C/按键）"
+    return [s for s in SLOTS if not known.get(s["k"]) or "未定" in known.get(s["k"], "")]
+
+
+def _stage(name: str, t0: float, **extra) -> Dict:
+    return {"stage": name, "ms": int((time.time() - t0) * 1000), **extra}
+
+
+# ───────────────────────────── LLM ─────────────────────────────
+
+def _llm(system: str, user: str, timeout: int = 90) -> tuple:
+    """调 DeepSeek。返回 (text, model, error)。没有 key 就直接返回错误，不假装。"""
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        return "", "", "NO_KEY"
+    body = json.dumps({
+        "model": "deepseek-chat",
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+        "temperature": 0.2,
+        "max_tokens": 2600,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.deepseek.com/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return d["choices"][0]["message"]["content"], d.get("model", "deepseek-chat"), ""
+    except urllib.error.HTTPError as e:
+        return "", "", "HTTP %s: %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))
+    except Exception as e:                                    # noqa: BLE001
+        return "", "", "%s: %s" % (type(e).__name__, str(e)[:160])
+
+
+def _system_prompt() -> str:
+    calcs = []
+    for name, fn in sorted(calc.ALL.items()):
+        r = fn(*([1.0] * (fn.__code__.co_argcount if not fn.__defaults__
+                          else fn.__code__.co_argcount - len(fn.__defaults__))))
+        calcs.append("- %s：%s（前提：%s）" % (name, r["formula"], "；".join(r["assumptions"][:2])))
+    return (
+        "你是硬件设计指导专家，为「零基础想学硬件的人」写一份《原理图设计指导文件》。\n"
+        "硬性规则（违反即作废）：\n"
+        "1. 只能使用下面给出的知识条目与计算器；不许引入未给出的数字或标准。\n"
+        "2. 每一条技术断言后面必须挂来源标签：[K-XXX] 或 [CALC:name]。\n"
+        "3. 参数缺失时只给方向，不许编数字，并在最后一节列出待确认项。\n"
+        "4. 输出 Markdown，五节固定顺序：\n"
+        "   ## 一、需求与规格 / ## 二、分模块原理图要点 / ## 三、PCB Layout 注意事项\n"
+        "   （必须含 3.1 阻抗控制、3.2 信号干扰、3.3 回流路径）/ ## 四、检查表 / ## 五、待确认与不包含\n"
+        "5. 每条建议写成三行：\n"
+        "   - 结论：…… [K-xxx] 或 [CALC:name]   ← 标签必须在【这一行行尾】\n"
+        "   - 为什么：……（承接上一条来源即可，不必重复标签）\n"
+        "   - 常见错：……\n"
+        "   例：- 结论：CC1/CC2 各接 5.1kΩ 下拉到 GND [K-ELEC-003]\n\n"
+        "可用计算器：\n" + "\n".join(calcs)
+    )
+
+
+def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
+    lines = ["用户需求：%s" % req, "", "已确认参数："]
+    if slots:
+        for k, v in slots.items():
+            lines.append("- %s = %s" % (k, v))
+    else:
+        lines.append("（无）")
+    lines += ["", "可引用的知识条目（只能引用这些 id）："]
+    for e in entries:
+        ev = e.get("evidence") or {}
+        lines.append("- [%s] %s｜%s｜适用：%s｜依据：%s %s（可信度 %s）"
+                     % (e["id"], e["title"], e["claim"], e["when"],
+                        ev.get("source"), ev.get("locator"), ev.get("confidence")))
+    lines += ["", "请按规则输出完整的指导文件。不要写开场白，直接从 ## 一、开始。"]
+    return "\n".join(lines)
+
+
+# ───────────────────────────── 业务流程 ─────────────────────────────
+
+def ask(message: str, slots: Dict[str, str]) -> Dict:
+    t_all = time.time()
+    stages: List[Dict] = []
+
+    t = time.time()
+    entries = kb.search(message, 6)
+    stages.append(_stage("检索知识库", t, n=len(entries)))
+
+    t = time.time()
+    d = reuse.plan(message)
+    stages.append(_stage("查复用（不重复造轮子）", t, verdict=d.verdict))
+
+    t = time.time()
+    miss = missing_slots(message, slots)
+    stages.append(_stage("判断槽位", t, missing=len(miss)))
+
+    if miss:
+        return {"kind": "ask", "questions": miss, "stages": stages,
+                "kb_hits": [{"id": e["id"], "title": e["title"]} for e in entries],
+                "reuse": d.as_dict(), "elapsed_ms": int((time.time() - t_all) * 1000),
+                "thinking": False}
+
+    t = time.time()
+    md, model, err = _llm(_system_prompt(), _user_prompt(message, slots, entries))
+    stages.append(_stage("模型组织（DeepSeek）" if not err else "模型不可用，降级为规则拼装",
+                         t, model=model or "-", error=err or ""))
+
+    if err:
+        md = _fallback_md(message, slots, entries)
+        return {"kind": "doc", "md": md, "model": "", "llm_error": err,
+                "cite": {"ok": None}, "stages": stages,
+                "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": False}
+
+    t = time.time()
+    c = cite.check(md, min_ratio=0.85)
+    if not c.ok:
+        # 一次修补机会：只补引用，不改内容
+        fix = ("下面这份文档有 %d 行技术断言没有来源标签。请**只补 [K-xxx]/[CALC:name] 标签**，"
+               "不要改动任何技术内容，原样返回全文：\n\n%s" % (len(c.unsourced_lines), md))
+        md2, _, err2 = _llm("你只做一件事：给技术断言补来源标签。只输出修改后的全文。", fix)
+        if not err2:
+            c2 = cite.check(md2, min_ratio=0.85)
+            if c2.ok:
+                md, c = md2, c2
+    stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
+
+    return {"kind": "doc", "md": md, "model": model,
+            "cite": c.detail(), "stages": stages,
+            "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
+
+
+def _fallback_md(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
+    """没有 key 时的降级：仍然用知识库条目拼，不编内容。"""
+    out = ["# 原理图设计指导文件（降级模式：未接模型）", "", "> 需求：%s" % req, ""]
+    out += ["## 一、需求与规格", ""]
+    for k in ("layers", "current", "supply", "size", "hs"):
+        out.append("- %s：%s" % (k, slots.get(k, "未确认")))
+    out += ["", "## 二、分模块原理图要点", ""]
+    for e in entries:
+        out.append("- %s [%s]" % (e["claim"], e["id"]))
+    out += ["", "## 三、PCB Layout 注意事项", "",
+            "### 3.1 阻抗控制 / 3.2 信号干扰 / 3.3 回流路径", "",
+            "（降级模式不做展开；请配置 DEEPSEEK_API_KEY 以获得完整文档）", "",
+            "## 四、检查表", "", "- [ ] ERC 0；- [ ] 重叠 0；- [ ] 每条网标号数一致", "",
+            "## 五、待确认与不包含", "", "- 见第一节未确认项"]
+    return "\n".join(out)
+
+
+# ───────────────────────────── HTTP ─────────────────────────────
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ForgeServe/0.3"
+
+    def log_message(self, fmt, *args):        # 安静一点
+        pass
+
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _file(self, path: Path):
+        if not path.is_file():
+            self._json({"error": "not found", "path": str(path)}, 404)
+            return
+        data = path.read_bytes()
+        ctype = "text/html; charset=utf-8" if path.suffix == ".html" else "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p in ("/", "/index.html"):
+            self._file(WEB / "index.html")
+        elif p == "/api/health":
+            self._json({"ok": True, "kb": len(kb.load()), "calc": len(calc.ALL),
+                        "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY")),
+                        "slots": len(SLOTS)})
+        elif p == "/api/slots":
+            self._json({"slots": SLOTS})
+        elif p == "/api/kb":
+            q = urllib.request.unquote(self.path.split("q=", 1)[1]) if "q=" in self.path else ""
+            self._json({"query": q, "hits": kb.search(q, 5)})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/api/ask":
+            self._json({"error": "not found"}, 404)
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:                                     # noqa: BLE001
+            self._json({"error": "bad json"}, 400)
+            return
+        msg = (body.get("message") or "").strip()
+        if not msg:
+            self._json({"error": "empty message"}, 400)
+            return
+        try:
+            self._json(ask(msg, body.get("slots") or {}))
+        except Exception as e:                                # noqa: BLE001
+            self._json({"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, 500)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="forge.serve")
+    ap.add_argument("--port", type=int, default=8777)
+    ap.add_argument("--host", default="127.0.0.1")
+    a = ap.parse_args(argv)
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    print("  Forge 服务已启动： http://%s:%d" % (a.host, a.port))
+    print("  知识库 %d 条 · 计算器 %d 支 · 模型 key %s"
+          % (len(kb.load()), len(calc.ALL), "有" if os.environ.get("DEEPSEEK_API_KEY") else "无（将降级）"))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  已停止")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

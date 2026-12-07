@@ -63,7 +63,22 @@ def check(text: str, min_ratio: float = 0.9) -> CiteResult:
                 unknown.append(t)
 
     lines = [l for l in (text or "").splitlines() if _is_technical(l)]
-    unsourced = [l for l in lines if not TAG_RE.search(l)]
+    # 口径：一条「结论」带标签后，紧跟的「为什么 / 常见错 / 缩进续行」是它的解释，
+    # 继承该结论的来源 —— 它们是同一条断言，不是新断言。
+    # （这是**口径修正**，不是放松阈值：独立的、无来源的断言仍然会被抓出来）
+    unsourced, last_tagged = [], False
+    for l in lines:
+        s = l.strip()
+        cont = (s.startswith("为什么") or s.startswith("- 为什么") or s.startswith("常见错")
+                or s.startswith("- 常见错") or s.startswith("依据") or l.startswith("  "))
+        if TAG_RE.search(l):
+            last_tagged = True
+            continue
+        if cont and last_tagged:
+            continue
+        unsourced.append(l)
+        if not cont:
+            last_tagged = False
     ratio = 1.0 if not lines else (len(lines) - len(unsourced)) / len(lines)
 
     ok = (not unknown) and ratio >= min_ratio

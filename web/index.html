@@ -136,6 +136,18 @@
   .ask-f .ghost{font-size:12.5px}
   .reveal{animation:rise .28s ease both}
   @keyframes rise{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+  .meta{font-size:12px;color:var(--muted);margin:4px 0 6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .meta .ok{color:var(--accent-ink);background:var(--accent-2);border:1px solid #cfeae5;
+            border-radius:999px;padding:1px 8px;font-size:11.5px}
+  .meta .no{color:var(--warn);background:var(--warn-bg);border:1px solid #f1dcb5;
+            border-radius:999px;padding:1px 8px;font-size:11.5px}
+  .think{margin:6px 0 8px}
+  .think summary{cursor:pointer;font-size:12px;color:var(--ink-2);outline:none}
+  .think summary:hover{color:var(--accent-ink)}
+  ul.stages{list-style:none;margin:6px 0 0;padding:0;border-left:2px solid #e3efef;padding-left:10px}
+  ul.stages li{display:flex;justify-content:space-between;font-size:12px;color:var(--ink-2);padding:1px 0}
+  ul.stages li b{font-weight:600;color:var(--muted)}
+  .typing .sec{color:var(--accent-ink);font-variant-numeric:tabular-nums}
   .typing{display:inline-flex;gap:4px;align-items:center;color:var(--muted);font-size:12.5px}
   .typing i{width:5px;height:5px;border-radius:50%;background:var(--muted);animation:bl 1s infinite}
   .typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
@@ -148,7 +160,7 @@
   <header>
     <div class="mark">铸</div>
     <div class="brand">铸板 Forge<small>原理图设计助手 · 输出设计指导文件</small></div>
-    <div class="pill"><span class="dot"></span>本地演示模式</div>
+    <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
   </header>
 
   <main>
@@ -663,53 +675,200 @@ function addMsg(who, html) {
   return el;
 }
 
-function generate(req) {
+/* ── Markdown 渲染（够用即可：标题/列表/粗体/行内代码） ── */
+function mdInline(x) {
+  return esc(x).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+function mdBlock(md) {
+  const out = []; let inUl = false;
+  for (const raw of md.split("\n")) {
+    const l = raw.replace(/\s+$/, "");
+    if (/^\s*[-*]\s+/.test(l)) {
+      if (!inUl) { out.push("<ul>"); inUl = true; }
+      out.push("<li>" + mdInline(l.replace(/^\s*[-*]\s+/, "")) + "</li>");
+      continue;
+    }
+    if (inUl) { out.push("</ul>"); inUl = false; }
+    if (!l.trim()) continue;
+    if (/^####?\s/.test(l)) { out.push("<h3>" + mdInline(l.replace(/^####?\s+/, "")) + "</h3>"); continue; }
+    if (/^>\s?/.test(l)) { out.push('<div class="callout">' + mdInline(l.replace(/^>\s?/, "")) + "</div>"); continue; }
+    out.push("<p>" + mdInline(l) + "</p>");
+  }
+  if (inUl) out.push("</ul>");
+  return out.join("");
+}
+function splitMd(md) {
+  const parts = md.split(/^##\s+/m);
+  const pre = parts.shift() || "";
+  return { pre, secs: parts.map(pp => {
+    const i = pp.indexOf("\n");
+    return { h: i < 0 ? pp : pp.slice(0, i), body: i < 0 ? "" : pp.slice(i + 1) };
+  }) };
+}
+function renderMd(md, tab) {
+  const doc = document.getElementById("doc");
+  const { pre, secs } = splitMd(md);
+  const keep = h => tab === "all" ? true
+    : tab === "pcb" ? /三、/.test(h)
+    : tab === "check" ? /四、|五、/.test(h) : /一、|二、/.test(h);
+  doc.innerHTML = "<h1>原理图设计指导文件</h1>"
+    + secs.filter(s => keep(s.h)).map(s =>
+        `<h2 class="reveal"><span class="n">§</span>${mdInline(s.h)}</h2>
+         <div class="reveal">${mdBlock(s.body)}</div>`).join("")
+    + `<div class="callout" style="margin-top:22px">本文件由知识库条目 + 计算器 + 模型组织生成；
+       每条技术断言后带 <code>[K-xxx]</code> / <code>[CALC:name]</code> 来源标签，可逐条下钻。</div>`;
+  doc.scrollTop = 0;
+}
+
+/* ── 后端调用（有服务就真跑，没有就降级） ── */
+const SERVED = location.protocol.indexOf("http") === 0;
+(function badge() {
+  const el = document.getElementById("mode");
+  if (!el) return;
+  if (!SERVED) { el.innerHTML = '<span class="dot"></span>本地规则模式 · 无后端'; el.title = "双击 HTML 打开时无法调用后端"; return; }
+  fetch("/api/health").then(r => r.json()).then(h => {
+    el.innerHTML = '<span class="dot"></span>已连后端 · 知识库 ' + h.kb + ' 条 · 计算器 ' + h.calc + ' 支'
+      + (h.llm_key ? ' · 模型在线' : ' · 无模型 key（将降级）');
+  }).catch(() => { el.innerHTML = '<span class="dot"></span>后端不可用'; });
+})();
+let LAST_MD = "";
+
+async function apiAsk(message, slots) {
+  const r = await fetch("/api/ask", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, slots: slots || {} })
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
+}
+
+function ticker(text) {
+  const el = document.createElement("span");
+  el.className = "typing";
+  el.innerHTML = `<i></i><i></i><i></i> ${esc(text)} <span class="sec">0s</span>`;
+  const t0 = Date.now();
+  const iv = setInterval(() => {
+    const s = el.querySelector(".sec");
+    if (s) s.textContent = Math.round((Date.now() - t0) / 1000) + "s";
+  }, 500);
+  el.stop = () => clearInterval(iv);
+  return el;
+}
+
+function stagesHtml(d) {
+  const st = (d.stages || []).map(s =>
+    `<li><span>${esc(s.stage)}</span><b>${s.ms}ms</b></li>`).join("");
+  const c = d.cite || {};
+  const badge = c.ok === true ? `<span class="ok">引用 ${Math.round((c.ratio || 0) * 100)}% · ${ (c.tags||[]).length } 个来源</span>`
+    : c.ok === false ? `<span class="no">引用不足 ${Math.round((c.ratio || 0) * 100)}%</span>` : `<span class="no">未校验</span>`;
+  return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${badge}</div>
+          <details class="think"><summary>思考过程（${(d.stages || []).length} 步）</summary><ul class="stages">${st}</ul></details>`;
+}
+
+function showDoc(d, bubble) {
+  LAST_MD = d.md || "";
+  renderMd(LAST_MD, TAB);
+  bubble.innerHTML = `<p>已生成：<b>${LAST_MD.split("\n").length}</b> 行 · ${d.elapsed_ms}ms</p>`
+    + stagesHtml(d)
+    + (d.llm_error ? `<p class="hint">模型不可用（${esc(d.llm_error)}），已降级为规则拼装。</p>` : "")
+    + `<p class="hint">右侧可切「原理图 / PCB Layout / 检查表」，也能复制或下载 .md。</p>`;
+}
+
+async function generate(req) {
   addMsg("me", esc(req));
-  const t = addMsg("forge", `<span class="typing"><i></i><i></i><i></i> 正在读需求（S1：先看缺什么）…</span>`);
+  const t = addMsg("forge", "");
+  const bubble = t.querySelector(".bubble");
+  const tk = ticker("正在思考：检索知识库 → 查复用 → 判断槽位");
+  bubble.innerHTML = ""; bubble.appendChild(tk);
   send.disabled = true;
 
-  setTimeout(() => {
-    const missing = missingSlots(req, {});
-    send.disabled = false;
-    const bubble = t.querySelector(".bubble");
-    if (missing.length) {
-      bubble.innerHTML =
-        `<p>需求里有 <b>${missing.length}</b> 个关键参数没提到 —— 先说清这几个，我再出文件。</p>` + askHtml(missing);
-      bubble.querySelector("#askOk").onclick = () => {
-        const slots = {};
-        missing.forEach(s => {
-          const picked = bubble.querySelector('input[name="' + s.k + '"]:checked');
-          if (picked) slots[s.k] = picked.value;
-        });
-        bubble.querySelector(".ask").remove();
-        finish(req, slots);
-      };
-      bubble.querySelector("#askSkip").onclick = () => {
-        bubble.querySelector(".ask").remove();
-        finish(req, {});
-      };
-    } else {
-      bubble.innerHTML = `<p>关键参数都齐了，直接出文件。</p>`;
-      finish(req, {});
+  if (SERVED) {
+    try {
+      const d = await apiAsk(req, {});
+      tk.stop();
+      if (d.kind === "ask") {
+        bubble.innerHTML = `<p>需求里有 <b>${d.questions.length}</b> 个关键参数没提到 —— 先说清这几个，我再出文件。</p>`
+          + stagesHtml(d) + askHtml(d.questions);
+        bubble.querySelector("#askOk").onclick = async () => {
+          const slots = {};
+          d.questions.forEach(s => {
+            const picked = bubble.querySelector('input[name="' + s.k + '"]:checked');
+            if (picked) slots[s.k] = picked.value;
+          });
+          bubble.querySelector(".ask").remove();
+          await finishApi(req, slots, bubble);
+        };
+        bubble.querySelector("#askSkip").onclick = async () => {
+          bubble.querySelector(".ask").remove();
+          await finishApi(req, {}, bubble);
+        };
+      } else {
+        showDoc(d, bubble);
+      }
+      send.disabled = false;
+      return;
+    } catch (e) {
+      tk.stop();
+      bubble.innerHTML = `<p class="hint">后端未启动（${esc(String(e.message || e))}），改用本地规则生成。</p>`;
     }
-  }, 420);
+  }
+
+  // ── 降级：本地规则（演示模式，不是模型） ──
+  const missing = missingSlots(req, {});
+  send.disabled = false;
+  if (missing.length) {
+    bubble.innerHTML = `<p>需求里有 <b>${missing.length}</b> 个关键参数没提到 —— 先说清这几个，我再出文件。</p>` + askHtml(missing);
+    bubble.querySelector("#askOk").onclick = () => {
+      const slots = {};
+      missing.forEach(s => {
+        const picked = bubble.querySelector('input[name="' + s.k + '"]:checked');
+        if (picked) slots[s.k] = picked.value;
+      });
+      bubble.querySelector(".ask").remove();
+      finish(req, slots);
+    };
+    bubble.querySelector("#askSkip").onclick = () => {
+      bubble.querySelector(".ask").remove();
+      finish(req, {});
+    };
+  } else {
+    bubble.innerHTML = `<p>关键参数都齐了，直接出文件。</p>`;
+    finish(req, {});
+  }
+}
+
+async function finishApi(req, slots, bubble) {
+  const tk = ticker("模型正在写文档（约 10~30 秒），写完会做引用校验");
+  bubble.innerHTML = ""; bubble.appendChild(tk);
+  try {
+    const d = await apiAsk(req, slots);
+    tk.stop();
+    if (d.kind === "ask") {
+      bubble.innerHTML = `<p>还差几个参数。</p>` + askHtml(d.questions);
+      return;
+    }
+    showDoc(d, bubble);
+  } catch (e) {
+    tk.stop();
+    bubble.innerHTML = `<p class="hint">后端出错：${esc(String(e.message || e))}</p>`;
+  }
 }
 
 function finish(req, slots) {
   const model = buildDoc(req, slots);
   CURRENT = model;
-  const t = addMsg("forge", `<span class="typing"><i></i><i></i><i></i> 正在组稿…</span>`);
-  setTimeout(() => {
-    const left = (model.unanswered || []).length;
-    t.querySelector(".bubble").innerHTML =
-      `<p>已生成：<b>${model.mods.length}</b> 个模块 · <b>${model.sections.length}</b> 节` +
-      (left ? `　<span style="color:var(--warn)">${left} 项待确认</span>`
-            : `　<span style="color:var(--accent-ink)">参数齐全</span>`) + `</p>
-       <p class="hint">右侧可切「原理图 / PCB Layout / 检查表」，也能下载 .md。</p>`;
-    renderDoc(model);
-    input.value = "";
-    input.style.height = "auto";
-  }, 380);
+  LAST_MD = toMarkdown(model);
+  const t = addMsg("forge", "");
+  const bubble = t.querySelector(".bubble");
+  const left = (model.unanswered || []).length;
+  bubble.innerHTML =
+    `<p>已生成：<b>${model.mods.length}</b> 个模块 · <b>${model.sections.length}</b> 节` +
+    (left ? `　<span style="color:var(--warn)">${left} 项待确认</span>`
+          : `　<span style="color:var(--accent-ink)">参数齐全</span>`) + `</p>
+     <p class="hint">本地规则模式（未接模型）：内容来自内置文案，不会思考。</p>`;
+  renderDoc(model);
+  input.value = "";
+  input.style.height = "auto";
 }
 
 send.onclick = () => { const v = input.value.trim(); if (v) generate(v); };
@@ -725,17 +884,17 @@ document.querySelectorAll(".chip").forEach(c => c.onclick = () => { input.value 
 document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
   document.querySelectorAll(".tab").forEach(x => x.classList.remove("on"));
   t.classList.add("on"); TAB = t.dataset.tab;
-  if (CURRENT) renderDoc(CURRENT);
+  if (LAST_MD) renderMd(LAST_MD, TAB); else if (CURRENT) renderDoc(CURRENT);
 });
 
 document.getElementById("copy").onclick = async () => {
-  if (!CURRENT) return;
-  try { await navigator.clipboard.writeText(toMarkdown(CURRENT)); flash("已复制"); }
+  if (!LAST_MD) return;
+  try { await navigator.clipboard.writeText(LAST_MD); flash("已复制"); }
   catch { flash("复制失败，请用下载"); }
 };
 document.getElementById("dl").onclick = () => {
-  if (!CURRENT) return;
-  const blob = new Blob([toMarkdown(CURRENT)], { type: "text/markdown;charset=utf-8" });
+  if (!LAST_MD) return;
+  const blob = new Blob([LAST_MD], { type: "text/markdown;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "原理图设计指导.md";
