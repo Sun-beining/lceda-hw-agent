@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>铸板 Forge · 原理图设计助手</title>
+<style>
+  :root{
+    --bg:#f7fafb; --panel:#ffffff; --line:#e5edf0; --line-strong:#d3e0e5;
+    --ink:#1c2b33; --ink-2:#4a5f6a; --muted:#7d919b;
+    --accent:#0f9b8e; --accent-2:#e6f7f4; --accent-ink:#0a6f66;
+    --warn:#b26a00; --warn-bg:#fff7e8;
+    --r-lg:16px; --r-md:12px; --r-sm:8px;
+    --sh:0 1px 2px rgba(16,24,40,.04), 0 8px 24px rgba(16,24,40,.05);
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .app{height:100%; display:flex; flex-direction:column; max-width:1320px; margin:0 auto; padding:18px 20px 16px;}
+
+  /* ── header ── */
+  header{display:flex; align-items:center; gap:12px; padding:2px 4px 14px;}
+  .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(140deg,#12b3a3,#0a7f75);
+        display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px;letter-spacing:.5px}
+  .brand{font-weight:650; letter-spacing:.2px}
+  .brand small{display:block;font-weight:400;color:var(--muted);font-size:12px;letter-spacing:0}
+  .pill{margin-left:auto; font-size:12px; color:var(--accent-ink); background:var(--accent-2);
+        border:1px solid #cdeee8; padding:4px 10px; border-radius:999px; display:flex; align-items:center; gap:6px}
+  .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+
+  /* ── layout ── */
+  main{flex:1; display:grid; grid-template-columns:minmax(360px,1fr) minmax(420px,1.15fr); gap:16px; min-height:0}
+  @media (max-width:980px){ main{grid-template-columns:1fr; grid-template-rows:1fr 1fr} }
+
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:var(--r-lg);
+        box-shadow:var(--sh); display:flex; flex-direction:column; min-height:0; overflow:hidden}
+
+  /* ── chat ── */
+  .chat-head{display:flex;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid var(--line)}
+  .chat-head b{font-size:13.5px;font-weight:600}
+  .chat-head span{font-size:12px;color:var(--muted)}
+  .msgs{flex:1; overflow:auto; padding:16px; display:flex; flex-direction:column; gap:14px}
+  .msg{display:flex; gap:10px; align-items:flex-start}
+  .msg .who{width:26px;height:26px;border-radius:8px;flex:0 0 26px;display:grid;place-items:center;
+            font-size:11px;font-weight:600;background:#eef3f5;color:var(--ink-2)}
+  .msg.me .who{background:var(--accent-2);color:var(--accent-ink)}
+  .bubble{background:#f6f9fa;border:1px solid var(--line);border-radius:12px;padding:10px 13px;max-width:86%}
+  .msg.me{flex-direction:row-reverse}
+  .msg.me .bubble{background:var(--accent-2);border-color:#cfeae5;color:#12433d}
+  .bubble p{margin:0 0 6px}
+  .bubble p:last-child{margin:0}
+  .bubble .hint{color:var(--muted);font-size:12.5px}
+
+  .chips{display:flex;flex-wrap:wrap;gap:8px;padding:0 16px 10px}
+  .chip{border:1px solid var(--line-strong);background:#fff;color:var(--ink-2);border-radius:999px;
+        padding:6px 11px;font-size:12.5px;cursor:pointer;transition:.15s}
+  .chip:hover{border-color:var(--accent);color:var(--accent-ink);background:var(--accent-2)}
+
+  .composer{border-top:1px solid var(--line); padding:12px 14px; display:flex; gap:10px; align-items:flex-end; background:#fff}
+  textarea{flex:1; resize:none; border:1px solid var(--line-strong); border-radius:12px; padding:10px 12px;
+           font:inherit; color:var(--ink); background:#fbfdfd; outline:none; min-height:44px; max-height:120px}
+  textarea:focus{border-color:var(--accent); background:#fff; box-shadow:0 0 0 3px rgba(15,155,142,.10)}
+  .send{border:0;background:var(--accent);color:#fff;border-radius:12px;padding:11px 16px;font:inherit;
+        font-weight:600;cursor:pointer;transition:.15s}
+  .send:hover{background:#0d8b80}
+  .send:disabled{background:#c8d8d8;cursor:not-allowed}
+
+  /* ── doc ── */
+  .doc-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .tabs{display:flex;gap:4px;background:#f1f6f7;padding:3px;border-radius:10px}
+  .tab{border:0;background:transparent;padding:6px 11px;border-radius:8px;font:inherit;font-size:12.5px;
+       color:var(--ink-2);cursor:pointer}
+  .tab.on{background:#fff;color:var(--accent-ink);font-weight:600;box-shadow:0 1px 2px rgba(16,24,40,.06)}
+  .tools{margin-left:auto;display:flex;gap:6px}
+  .ghost{border:1px solid var(--line-strong);background:#fff;color:var(--ink-2);border-radius:9px;
+         padding:6px 10px;font-size:12.5px;cursor:pointer}
+  .ghost:hover{border-color:var(--accent);color:var(--accent-ink)}
+
+  .doc{flex:1; overflow:auto; padding:22px 26px 40px}
+  .empty{height:100%;display:grid;place-items:center;text-align:center;color:var(--muted);padding:30px}
+  .empty h3{color:var(--ink-2);font-weight:600;margin:0 0 6px}
+
+  .doc h1{font-size:20px;margin:0 0 4px;letter-spacing:.2px}
+  .doc .sub{color:var(--muted);font-size:12.5px;margin-bottom:18px}
+  .doc h2{font-size:15px;margin:26px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line);
+          display:flex;align-items:center;gap:8px}
+  .doc h2 .n{width:20px;height:20px;border-radius:6px;background:var(--accent-2);color:var(--accent-ink);
+             font-size:11px;display:grid;place-items:center;flex:0 0 20px}
+  .doc h3{font-size:13.5px;margin:16px 0 6px;color:var(--ink-2)}
+  .doc ul{margin:6px 0 10px;padding-left:18px}
+  .doc li{margin:4px 0}
+  .doc li b{font-weight:600;color:var(--ink)}
+  .doc code{background:#f1f6f7;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12.5px;
+            font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#0b5f57}
+  .doc pre{background:#f6fafa;border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow:auto;
+           font-size:12.5px;line-height:1.55;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#234}
+  .doc .callout{border-left:3px solid var(--accent);background:#f4fbfa;padding:10px 13px;border-radius:0 10px 10px 0;
+                margin:10px 0;font-size:13px;color:#17564f}
+  .doc .warn{border-left-color:var(--warn);background:var(--warn-bg);color:#6b4200}
+  .check{list-style:none;padding-left:0}
+  .check li{display:flex;gap:9px;align-items:flex-start;padding:5px 0}
+  .box{width:15px;height:15px;border:1.5px solid var(--line-strong);border-radius:4px;flex:0 0 15px;margin-top:3px;cursor:pointer}
+  .box.on{background:var(--accent);border-color:var(--accent);position:relative}
+  .box.on:after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid #fff;
+                border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .reveal{animation:rise .28s ease both}
+  @keyframes rise{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+  .typing{display:inline-flex;gap:4px;align-items:center;color:var(--muted);font-size:12.5px}
+  .typing i{width:5px;height:5px;border-radius:50%;background:var(--muted);animation:bl 1s infinite}
+  .typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
+  @keyframes bl{0%,80%,100%{opacity:.25}40%{opacity:1}}
+  footer{padding:8px 4px 0;color:var(--muted);font-size:11.5px;display:flex;gap:14px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="mark">铸</div>
+    <div class="brand">铸板 Forge<small>原理图设计助手 · 输出设计指导文件</small></div>
+    <div class="pill"><span class="dot"></span>本地演示模式</div>
+  </header>
+
+  <main>
+    <!-- 左：对话 -->
+    <section class="card">
+      <div class="chat-head"><b>对话</b><span>说清需求，我出设计指导文件</span></div>
+      <div class="msgs" id="msgs">
+        <div class="msg">
+          <div class="who">铸</div>
+          <div class="bubble">
+            <p>把需求告诉我，我输出一份**原理图设计指导文件**，并把 PCB Layout 的注意事项（阻抗 / 串扰 / 回流）标在对应位置。</p>
+            <p class="hint">当前是演示模式：指导内容由内置规则库生成，还没有接大模型。电路结论仍需你复核。</p>
+          </div>
+        </div>
+      </div>
+      <div class="chips" id="chips">
+        <button class="chip">锂电池供电的 555 呼吸灯板，Type-C 充电</button>
+        <button class="chip">USB 转 I²C 的温湿度传感器小板，3.3V 供电</button>
+        <button class="chip">24V 输入的继电器驱动板，带光耦隔离</button>
+      </div>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="例如：Type-C 供电、锂电充电、3.3V MCU、I²C 传感器…"></textarea>
+        <button class="send" id="send">生成</button>
+      </div>
+    </section>
+
+    <!-- 右：文档 -->
+    <section class="card">
+      <div class="doc-head">
+        <div class="tabs">
+          <button class="tab on" data-tab="all">全文</button>
+          <button class="tab" data-tab="sch">原理图</button>
+          <button class="tab" data-tab="pcb">PCB Layout</button>
+          <button class="tab" data-tab="check">检查表</button>
+        </div>
+        <div class="tools">
+          <button class="ghost" id="copy">复制</button>
+          <button class="ghost" id="dl">下载 .md</button>
+        </div>
+      </div>
+      <div class="doc" id="doc">
+        <div class="empty">
+          <div>
+            <h3>还没有生成内容</h3>
+            <p>左侧选一个示例，或自己描述需求</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>判据：每条建议都对应一个可检查项（见「检查表」）</span>
+    <span>不确定的地方会明说，不编数字</span>
+  </footer>
+</div>
+
+<script>
+/* ══════════════════════════════════════════════════════════════
+   规则库：每个模块 = 原理图要点 + 该模块专属的 layout 注意
+   写作原则：每条都要能落到「怎么检查」，不写正确但没用的话
+   ══════════════════════════════════════════════════════════════ */
+const KB = {
+  usbc: {
+    title: "Type-C 供电与充电",
+    why: "受电端最容易漏的是 CC 下拉；没有它，充电器不认你是设备。",
+    sch: [
+      { t: "CC1 / CC2 各接一颗 <code>5.1kΩ</code> 下拉到 GND", w: "这是 UFP（受电设备）的身份声明。缺了它，PD/普通充电器都不会给电 —— 这是最常见的「板子插上没反应」。" },
+      { t: "VBUS 四根脚（A4/B4/A9/B9 等）并联后再走主线", w: "单脚过流能力有限；并联降低接触电阻与压降。" },
+      { t: "VBUS 入口放 <code>10µF</code> + <code>0.1µF</code>，靠近连接器", w: "拔插瞬间的浪涌先被这两颗吃掉，别让后面的芯片挨第一下。" },
+      { t: "外壳/屏蔽脚（EH/SHIELD）接 GND", w: "悬空等于天线；接 GND 才把 ESD 能量导走。" },
+      { t: "若要走数据，D+/D− 成对出现且不要反序（A6/B6 与 A7/B7）", w: "反序后正反插只有一面能用。" }
+    ],
+    layout: [
+      { t: "连接器到保险丝/防反接器件的走线按电流算宽度", w: "0.5A 用 0.3mm 起步；1A 以上建议 ≥0.5mm 或铺铜，别用细颈。" },
+      { t: "ESD/TVS 必须紧贴连接器（<5mm），地回路越短越好", w: "TVS 离得远，脉冲先打到芯片再回来，等于没保护。" },
+      { t: "VBUS 与 GND 走线尽量并行、贴近，减小环路面积", w: "环路面积是辐射与压降的共同来源。" }
+    ]
+  },
+  battery: {
+    title: "锂电池与充放电",
+    why: "充电电流、终止电压、保护，三件事任一做错都会伤电池。",
+    sch: [
+      { t: "充电 IC 的 PROG 电阻按目标电流选（如 TP4056：<code>1.2kΩ ≈ 1A</code>）", w: "电流越大发热越大；没有散热条件就别贪快。" },
+      { t: "电池座正负极不要靠丝印判断，用封装 1 脚标记", w: "接反一次，板子和电池一起去。" },
+      { t: "充电状态脚（CHRG/STDBY）要么接指示灯，要么明确标 NC", w: "悬空会触发 ERC 浮空告警，也让人不知道在不在充。" },
+      { t: "如需过放保护，用带保护的电池或加保护 IC，别只靠软件", w: "软件跑飞时，硬件是最后一道闸。" }
+    ],
+    layout: [
+      { t: "充电电流路径（VBUS→IC→电池）尽量短、宽，避免与模拟地共用细线", w: "1A 在 0.2mm 线上就是几十 mV 压降与明显发热。" },
+      { t: "电池负极回到充电 IC 的 GND 脚要单独走，最后单点汇到总地", w: "大电流在地平面上乱跑，会把采样地和信号地一起抬起来。" },
+      { t: "热敏/采样线远离功率路径，必要时包地", w: "采样线上的 mV 级噪声会直接变成温度/电流误差。" }
+    ]
+  },
+  mcu: {
+    title: "MCU 与最小系统",
+    why: "去耦、复位、时钟，是「能不能稳定跑」的三根柱子。",
+    sch: [
+      { t: "每个电源脚一颗 <code>0.1µF</code>，电源域再并一颗 <code>4.7~10µF</code>", w: "小电容管高频、大电容管瞬态；只放一颗大的等于没放。" },
+      { t: "复位脚按手册接 RC 或专用复位 IC，不要悬空", w: "悬空复位脚会被噪声随机复位。" },
+      { t: "晶振负载电容按晶体规格书取（常见 12~22pF）", w: "电容取错 = 频偏，通信会时好时坏。" },
+      { t: "未用的 IO 要么配置为输出，要么外部明确处理", w: "浮空输入脚漏电、易受干扰。" },
+      { t: "调试口（SWD/UART）留测试点，标注在丝印上", w: "没有调试口，第一次上电就只能靠猜。" }
+    ],
+    layout: [
+      { t: "<code>0.1µF</code> 去耦电容必须紧贴电源脚（<2mm），先过电容再进芯片", w: "电容离得远，它的回路电感就把高频旁路能力抵消了 —— 这是「放了电容还是抖」的头号原因。" },
+      { t: "晶振紧贴芯片，走线短且等长，下面不走任何信号，周围包地并多点接地", w: "晶振是板上最容易被耦合的敏感点；包地不打孔等于没包。" },
+      { t: "复位、BOOT 等配置脚走线远离时钟与开关节点", w: "这些脚一旦被毛刺触发，表现为「偶发不启动」。" },
+      { t: "MCU 下方地平面保持完整，不要被过孔阵列切碎", w: "地碎了，回流就得绕路，EMI 与误码一起上来。" }
+    ]
+  },
+  i2c: {
+    title: "I²C 总线",
+    why: "上拉阻值和走线电容决定波形；上拉放错位置等于白放。",
+    sch: [
+      { t: "SDA/SCL 各一颗上拉（<code>2.2k~10kΩ</code>，400kHz 建议 2.2~4.7k）", w: "上拉越大上升沿越慢；总线电容越大越要小阻值。" },
+      { t: "整条总线只在一处上拉，不要每个从机都挂", w: "多组上拉并联 = 等效阻值变小 = 灌电流超标。" },
+      { t: "不同电压域之间用双向电平转换（MOSFET 型）", w: "直接上拉跨域会通过体二极管倒灌。" },
+      { t: "长总线或易受干扰场合，串联 <code>22~100Ω</code> 做阻尼", w: "抑制振铃，代价是上升沿稍慢。" }
+    ],
+    layout: [
+      { t: "SDA/SCL 并行且尽量短；与时钟/开关节点保持 ≥3W 间距", w: "I²C 是开漏 + 高阻，抗串扰能力比推挽差。" },
+      { t: "上拉电阻放在总线末端（离最远从机近的一端）", w: "放中间会让两段各带一半电容，波形两边都难看。" },
+      { t: "总线下方地平面连续；不要跨分割", w: "跨分割时回流绕行，边沿变缓 + 辐射变大。" },
+      { t: "连接器处的 I²C 加 ESD 保护，注意结电容（<5pF）", w: "TVS 结电容太大会把 400kHz 波形拖圆。" }
+    ]
+  },
+  usbdata: {
+    title: "USB 2.0 数据",
+    why: "差分对不是「两根线并排」，它是 90Ω 差分阻抗 + 等长 + 连续参考面。",
+    sch: [
+      { t: "D+/D− 串联 <code>22Ω</code> 匹配电阻（部分方案内置，按芯片手册）", w: "抑制反射；没有它高速时眼图会闭合。" },
+      { t: "D+/D− 上加 ESD，选低结电容型号（<1.5pF）", w: "结电容大 = 边沿变缓 = 误码。" }
+    ],
+    layout: [
+      { t: "差分对按 <b>90Ω 差分阻抗</b>设计，先定叠层再定线宽/间距", w: "阻抗由 线宽 W / 间距 S / 介质厚 H / Er / 铜厚 T 共同决定，不能凭经验拍。" },
+      { t: "差分对内等长（±0.15mm 内），对外不需要等长", w: "对内偏长会转换成共模，辐射变大。" },
+      { t: "差分对下方参考地必须连续，禁止跨分割；换层时旁边加回流地过孔", w: "跨分割 = 阻抗突变 + 回流断裂，这是 USB 掉速/不识别的高频原因。" },
+      { t: "与其它信号保持 ≥3W 间距，远离时钟、DC-DC 电感与晶振", w: "差分对再稳也扛不住旁边一颗开关电感。" },
+      { t: "走线尽量在同一层走完，减少过孔（每个过孔都是一次阻抗不连续）", w: "过孔带来的寄生电容会让 480Mbps 明显劣化。" }
+    ]
+  },
+  analog: {
+    title: "模拟/振荡电路（如 555）",
+    why: "模拟部分不怕「算错」，怕「被干扰」——布局比参数更致命。",
+    sch: [
+      { t: "定时电阻/电容靠近 555 的 DISCH/THRES/TRIG 脚，走线短", w: "这三根线是高阻节点，长线等于天线。" },
+      { t: "CONT（5 脚）接 <code>0.1µF</code> 到 GND", w: "不接会让阈值随电源噪声漂，频率跟着抖。" },
+      { t: "电源脚旁放 <code>0.1µF</code> + <code>10µF</code>", w: "555 在翻转瞬间有较大瞬态电流，靠电容就近供给。" },
+      { t: "输出串限流电阻再驱动 LED", w: "直接驱动会超 IO 电流，也会把电源拉塌。" }
+    ],
+    layout: [
+      { t: "定时网络（R/C）集中在 555 附近，回路面积最小化", w: "高阻节点 + 大环路 = 拾噪，表现为频率漂移/闪灯。" },
+      { t: "模拟地与数字地分开走，最后单点汇合", w: "多点汇合会形成地环路，噪声互相串。" },
+      { t: "远离 DC-DC 电感、晶振与任何 dv/dt 大的节点", w: "开关节点是最强干扰源，距离比屏蔽更有效。" },
+      { t: "必要时在定时电容外侧包地，且包地两端打孔", w: "只包不接地 = 造了一根天线。" }
+    ]
+  },
+  relay: {
+    title: "继电器/负载驱动与隔离",
+    why: "感性负载断开时的反峰，能直接把驱动管打穿。",
+    sch: [
+      { t: "线圈两端并续流二极管（<code>1N4148/1N4007</code>），方向别接反", w: "反峰电压可达电源数倍；没有它，三极管几天就坏。" },
+      { t: "驱动管基极/栅极串限流电阻，栅极加下拉", w: "MOS 栅极浮空会误导通。" },
+      { t: "光耦隔离时，两侧地必须真的分开（不要共地）", w: "共地等于没隔离，还会把高压侧噪声带进来。" },
+      { t: "触点侧预留 RC 吸收或压敏电阻位置", w: "触点打火是 EMI 与寿命的主要杀手。" }
+    ],
+    layout: [
+      { t: "高压侧与低压侧<b>物理分区</b>，间距 ≥ 电气间隙要求（按工作电压查表）", w: "爬电距离不够，湿气+灰尘就会打火。" },
+      { t: "隔离带下方<b>不得铺铜</b>（两侧地都不能伸进来）", w: "铜皮跨过隔离带，隔离就废了。" },
+      { t: "继电器线圈的续流回路面积尽量小，紧贴线圈引脚", w: "续流环路是主要辐射源。" },
+      { t: "大电流触点走线按载流算，并远离信号线（≥3W 或加隔离槽）", w: "负载电流突变会耦合到信号线上。" }
+    ]
+  },
+  ldo: {
+    title: "LDO 稳压",
+    why: "LDO 只怕两件事：压差不够、散热不够。",
+    sch: [
+      { t: "输入/输出各 <code>1µF</code>+<code>0.1µF</code>，按手册要求的 ESR 范围选", w: "某些 LDO 对输出电容 ESR 敏感，选错会自激。" },
+      { t: "核算功耗 <code>P=(Vin−Vout)×I</code>，对照封装热阻", w: "例：12V→3.3V/200mA = 1.74W，SOT-23 直接烧。" },
+      { t: "使能脚不要悬空", w: "悬空可能处于不定态。" }
+    ],
+    layout: [
+      { t: "输入/输出电容紧贴 LDO 引脚，地端直接下地平面", w: "电容的回路电感决定它高频时还算不算电容。" },
+      { t: "LDO 下方铺铜散热，多打过孔到地平面", w: "热是通过焊盘→铜→过孔→平面走的。" },
+      { t: "输出走线先经过电容再进负载", w: "T 型接法会让负载先吃到噪声。" }
+    ]
+  },
+  buck: {
+    title: "DC-DC 降压",
+    why: "开关电源的成败几乎全在布局：环路面积、接地、反馈取样。",
+    sch: [
+      { t: "输入电容（<code>10µF</code> 陶瓷 + <code>0.1µF</code>）紧贴 VIN 与 GND 脚", w: "输入电容是开关电流的唯一本地来源，离远了就变成辐射环路。" },
+      { t: "反馈分压电阻靠近 FB 脚，取样点接在输出电容之后", w: "取样点靠前会把纹波算进去，输出偏高。" },
+      { t: "电感按饱和电流选，别按平均电流选", w: "饱和后电感量骤降，电流失控。" },
+      { t: "EN/软启动脚按手册处理，不要悬空", w: "上电时序不可控会冲击负载。" }
+    ],
+    layout: [
+      { t: "<b>功率环路</b>（VIN→上管→电感→输出电容→GND）面积最小化，这是第一条", w: "环路面积直接决定辐射与效率；这一条做对，其它都好说。" },
+      { t: "开关节点（SW）铜皮要小，且远离 FB、晶振、连接器", w: "SW 是板上 dv/dt 最大的节点，铜皮越大越「响」。" },
+      { t: "FB 走线远离 SW 与电感，必要时包地（两端打孔）", w: "FB 上几十 mV 的耦合就会让输出纹波变大。" },
+      { t: "地：功率地与信号地在 IC 的 GND 脚单点汇合", w: "多点汇合把开关噪声注进信号地。" },
+      { t: "电感下方禁止走信号线（尤其是高阻节点）", w: "电感漏磁会直接耦合进走线。" }
+    ]
+  }
+};
+
+/* ── 关键词 → 模块 ── */
+const RULES = [
+  [/(type-?c|usb-?c|充电|供电口)/i, "usbc"],
+  [/(锂电|电池|bat)/i, "battery"],
+  [/(usb\s*数据|usb2|usb\s*转|usb\s*hub|差分|d\+|d-)/i, "usbdata"],
+  [/(i2c|i²c|传感器|温湿度|sht|bme)/i, "i2c"],
+  [/(555|振荡|呼吸灯|定时)/i, "analog"],
+  [/(继电器|负载|24v|光耦|隔离)/i, "relay"],
+  [/(ldo|稳压|3\.3v|线性稳压)/i, "ldo"],
+  [/(降压|buck|dcdc|dc-dc|开关电源|24v|12v)/i, "buck"],
+  [/(mcu|单片机|stm32|nrf|esp|主控)/i, "mcu"]
+];
+
+function detect(req) {
+  const hit = [];
+  for (const [re, key] of RULES) if (re.test(req) && !hit.includes(key)) hit.push(key);
+  if (!hit.length) hit.push("mcu");
+  // 供电口 + 电池 → 自动补一个 MCU? 不。保持「只给推断得到的东西」
+  return hit;
+}
+
+/* ── 生成文档模型 ── */
+function buildDoc(req) {
+  const mods = detect(req);
+  const sections = [];
+
+  sections.push({
+    kind: "sch", h: "一、需求解读与设计约束",
+    html: `
+      <p>你的描述：<b>${esc(req)}</b></p>
+      <p>我从里面读出的模块：<b>${mods.map(k => KB[k].title).join(" · ")}</b></p>
+      <div class="callout">下面每条建议都对应「检查表」里的一个可勾选项。
+      如果某个参数我无法从描述里确定（例如电流、层数、板框），会在最后一节列出来 —— <b>不猜</b>。</div>`
+  });
+
+  let idx = 2;
+  const schBlocks = mods.map(k => {
+    const m = KB[k];
+    return `
+      <h3>${m.title}</h3>
+      <p style="color:var(--muted);font-size:12.5px;margin:0 0 6px">${m.why}</p>
+      <ul>${m.sch.map(i => `<li><b>${i.t}</b><br><span style="color:var(--muted);font-size:12.5px">${i.w}</span></li>`).join("")}</ul>`;
+  }).join("");
+
+  sections.push({
+    kind: "sch", h: "二、分模块原理图要点",
+    html: schBlocks
+  });
+
+  // PCB 部分：三大固定主题 + 各模块专属
+  const perMod = mods.map(k => `
+    <h3>${KB[k].title}</h3>
+    <ul>${KB[k].layout.map(i => `<li><b>${i.t}</b><br><span style="color:var(--muted);font-size:12.5px">${i.w}</span></li>`).join("")}</ul>`).join("");
+
+  sections.push({
+    kind: "pcb", h: "三、PCB Layout 注意事项",
+    html: `
+      <div class="callout warn"><b>先定叠层，再谈布线。</b>
+      阻抗、串扰、回流三件事全部依赖叠层（层数 / 介质厚度 / Er / 铜厚）。
+      叠层没定就画线，等于闭着眼睛量尺寸。</div>
+
+      <h3>3.1 阻抗控制</h3>
+      <ul>
+        <li><b>先判断「要不要控」</b>：USB 2.0 差分 <code>90Ω</code>；以太网 <code>100Ω</code>；射频单端 <code>50Ω</code>；
+            I²C/GPIO 这类低速信号一般不控。控错比不控更浪费。</li>
+        <li><b>微带 ≠ 带状线</b>：外层（有绿油）用微带公式，内层（上下都有参考面）用带状线公式。
+            同一组线宽不能两种都套。</li>
+        <li><b>参考面必须连续</b>：跨分割 = 阻抗突变 + 回流断裂。这一条比「线宽算得准不准」更致命。</li>
+        <li><b>留 10% 余量</b>：板厂阻抗公差通常 ±10%，设计值卡在边缘就会有一半板子超差。</li>
+        <li><b>用两条路算</b>：解析式给初值，场求解器复核；两者差 &gt;5% 就说明模型假设不成立，要停下来查。</li>
+      </ul>
+
+      <h3>3.2 信号干扰（串扰 / EMI）</h3>
+      <ul>
+        <li><b>3W 规则</b>：敏感线与其他线中心距 ≥ 3 倍线宽；条件允许用 3W 的边到边版本更保险。</li>
+        <li><b>相邻层走线正交</b>：平行走线会把两层变成一块大电容，串扰直接翻倍。</li>
+        <li><b>包地要打孔</b>：只画一圈地线不打孔，等于造了一根天线；两端 + 每 100mil 打一个。</li>
+        <li><b>开关电源是最强干扰源</b>：SW 节点铜皮尽量小、远离高阻节点；电感下方不走线。</li>
+        <li><b>晶振</b>：贴芯片、走线短、下方禁走线、包地多点接地。</li>
+      </ul>
+
+      <h3>3.3 回流路径（最容易被忽略）</h3>
+      <ul>
+        <li><b>每条信号都有回流</b>，且回流走「最小电感路径」 —— 就是紧贴信号正下方的那个平面。</li>
+        <li><b>头号杀手是跨分割</b>：信号跨过地平面裂缝，回流被迫绕远，环路面积暴增 ⇒ EMI + 误码 + 边沿变缓。</li>
+        <li><b>换层要带回流过孔</b>：信号打过孔换层，回流也得换层，否则在过孔处形成大环。</li>
+        <li><b>地平面完整 &gt; 多打孔</b>：先把平面保住，再谈缝合；被切碎的地平面上打再多孔也救不回来。</li>
+        <li><b>去耦电容的回路面积</b>：电容—电源脚—地 三点越近越好，回路越小高频越有效。</li>
+      </ul>
+
+      <h3>3.4 各模块的具体注意</h3>
+      ${perMod}
+
+      <h3>3.5 其它</h3>
+      <ul>
+        <li><b>ESD</b>：接口处 TVS 贴近连接器，地回路短；数据线选低结电容型号。</li>
+        <li><b>电流密度</b>：按 IPC-2221 算线宽，1A 不建议低于 0.5mm（外层、10°C 温升）；大电流走铺铜。</li>
+        <li><b>丝印</b>：不要压焊盘；极性、1 脚、接口方向必须标。</li>
+        <li><b>工艺</b>：拼板留工艺边，Mark 点对称放置。</li>
+      </ul>`
+  });
+
+  // 检查表（从各模块抽条目）
+  const checks = [];
+  for (const k of mods) {
+    for (const i of KB[k].sch.slice(0, 3)) checks.push(strip(i.t));
+    for (const i of KB[k].layout.slice(0, 2)) checks.push(strip(i.t));
+  }
+  checks.push("叠层已确定（层数/介质厚度/Er/铜厚），控阻抗线宽由叠层算出");
+  checks.push("所有差分对：对内等长、参考面连续、换层带回流过孔");
+  checks.push("每个电源脚 2mm 内有 0.1µF；电源域有 10µF 级储能");
+  checks.push("地平面无跨分割；关键信号回流路径已检查");
+  checks.push("ERC / DRC 均无未解释告警");
+
+  sections.push({
+    kind: "check", h: "四、检查表",
+    html: `<ul class="check">${checks.map(c => `<li><span class="box" data-k></span><span>${c}</span></li>`).join("")}</ul>`
+  });
+
+  // 不确定项（诚实）
+  sections.push({
+    kind: "sch", h: "五、需要你确认的参数（我不猜）",
+    html: `<ul>
+      <li>供电电压与最大电流：决定线宽、连接器选型、LDO/DC-DC 方案。</li>
+      <li>板框尺寸与安装孔：决定布局分区与器件密度。</li>
+      <li>层数预算（2 / 4 层）：直接决定能否做受控阻抗与完整地平面。</li>
+      <li>工作环境温度与散热条件：决定功率器件的降额。</li>
+    </ul>
+    <div class="callout warn">以上任一项没定，我就只能给「方向」不能给「数字」。
+    这也是本项目的原则：<b>宁可报不确定，也不给一个看起来很像真的结论</b>。</div>`
+  });
+
+  return { req, mods, sections };
+}
+
+/* ── 工具函数 ── */
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function strip(s) { return s.replace(/<[^>]+>/g, ""); }
+
+/* ── 渲染 ── */
+let CURRENT = null, TAB = "all";
+
+function renderDoc(model) {
+  const doc = document.getElementById("doc");
+  if (!model) return;
+  const shown = model.sections.filter(s => TAB === "all" || s.kind === TAB ||
+    (TAB === "sch" && s.kind === "sch") || (TAB === "pcb" && s.kind === "pcb") || (TAB === "check" && s.kind === "check"));
+  doc.innerHTML = `
+    <h1>原理图设计指导文件</h1>
+    <div class="sub">需求：${esc(model.req).slice(0, 90)} · 由规则库生成 · ${new Date().toLocaleString("zh-CN")}</div>
+    ${shown.map(s => `<h2 class="reveal"><span class="n">§</span>${s.h}</h2><div class="reveal">${s.html}</div>`).join("")}
+    <div class="callout" style="margin-top:22px">本文件是<b>设计指导</b>，不是最终电路。
+    关键参数（电流/层数/板框）确认后，才能进入原理图与 PCB 的具体设计。</div>`;
+  doc.querySelectorAll(".box").forEach(b => b.onclick = () => b.classList.toggle("on"));
+  doc.scrollTop = 0;
+}
+
+function toMarkdown(model) {
+  const lines = ["# 原理图设计指导文件", "", "> 需求：" + model.req, ""];
+  for (const s of model.sections) {
+    lines.push("## " + s.h, "");
+    lines.push(htmlToMd(s.html), "");
+  }
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
+}
+
+function htmlToMd(html) {
+  let h = html;
+  h = h.replace(/<h3[^>]*>/g, "\n### ").replace(/<\/h3>/g, "\n");
+  h = h.replace(/<li[^>]*>/g, "\n- ").replace(/<\/li>/g, "");
+  h = h.replace(/<br\s*\/?>/g, "\n");
+  h = h.replace(/<\/(p|div|ul)>/g, "\n");
+  h = h.replace(/<[^>]+>/g, "");
+  h = h.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+  // 关键：模板字符串里带 4 空格缩进，Markdown 会当成代码块 —— 必须逐行去掉首部空白
+  const raw = h.split("\n").map(l => l.replace(/^[ \t]+/, "").replace(/[ \t]+$/, ""));
+  const out = [];
+  let inList = false;
+  for (const l of raw) {
+    if (!l) { out.push(""); inList = false; continue; }
+    if (l.startsWith("- ")) { out.push(l); inList = true; continue; }
+    if (l.startsWith("### ")) { out.push("", l, ""); inList = false; continue; }
+    // 列表项的说明文字：缩进两格保持在同一项里
+    out.push(inList ? "  " + l : l);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/* ── 交互 ── */
+const msgs = document.getElementById("msgs");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+
+function addMsg(who, html) {
+  const el = document.createElement("div");
+  el.className = "msg" + (who === "me" ? " me" : "");
+  el.innerHTML = `<div class="who">${who === "me" ? "你" : "铸"}</div><div class="bubble">${html}</div>`;
+  msgs.appendChild(el);
+  msgs.scrollTop = msgs.scrollHeight;
+  return el;
+}
+
+function generate(req) {
+  addMsg("me", esc(req));
+  const t = addMsg("forge", `<span class="typing"><i></i><i></i><i></i> 正在拆需求、匹配规则库…</span>`);
+  send.disabled = true;
+
+  setTimeout(() => {
+    const model = buildDoc(req);
+    CURRENT = model;
+    t.querySelector(".bubble").innerHTML =
+      `<p>已生成：<b>${model.mods.length}</b> 个模块，<b>${model.sections.length}</b> 节内容。</p>
+       <p class="hint">右侧可切「原理图 / PCB Layout / 检查表」，也能下载 .md。</p>`;
+    renderDoc(model);
+    send.disabled = false;
+    input.value = "";
+    input.style.height = "auto";
+  }, 520);
+}
+
+send.onclick = () => { const v = input.value.trim(); if (v) generate(v); };
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send.click(); }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 120) + "px";
+});
+document.querySelectorAll(".chip").forEach(c => c.onclick = () => { input.value = c.textContent; generate(c.textContent); });
+
+document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
+  document.querySelectorAll(".tab").forEach(x => x.classList.remove("on"));
+  t.classList.add("on"); TAB = t.dataset.tab;
+  if (CURRENT) renderDoc(CURRENT);
+});
+
+document.getElementById("copy").onclick = async () => {
+  if (!CURRENT) return;
+  try { await navigator.clipboard.writeText(toMarkdown(CURRENT)); flash("已复制"); }
+  catch { flash("复制失败，请用下载"); }
+};
+document.getElementById("dl").onclick = () => {
+  if (!CURRENT) return;
+  const blob = new Blob([toMarkdown(CURRENT)], { type: "text/markdown;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "原理图设计指导.md";
+  a.click(); URL.revokeObjectURL(a.href);
+};
+function flash(msg) {
+  const b = document.getElementById("copy"), old = b.textContent;
+  b.textContent = msg; setTimeout(() => b.textContent = old, 1200);
+}
+</script>
+</body>
+</html>
