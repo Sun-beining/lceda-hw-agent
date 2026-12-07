@@ -117,7 +117,7 @@ node web/test_generator.js --dump   # 额外导出示例到 docs/
 
 ```bash
 python -m forge kb "Type-C 插上没电"            # 检索知识库（带出处/适用条件/反例）
-python -m forge calc trace_width_ipc2221 current_a=1 delta_t_qc=10   # 数字由函数算，不由模型编
+python -m forge calc trace_width_ipc2221 current_a=1 delta_t_c=10   # 数字由函数算，不由模型编
 python tests/run.py                              # 22 条断言：计算器黄金值 + 检索 + 引用闸门
 ```
 
