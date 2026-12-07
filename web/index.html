@@ -159,6 +159,12 @@
   .trace summary{cursor:pointer;font-size:11.5px;color:var(--accent-ink)}
   .trace pre{background:#f4fafa;border:1px solid #e3efef;border-radius:8px;padding:8px;
              margin:4px 0 2px;font-size:11.5px;line-height:1.5;max-height:240px;overflow:auto;white-space:pre-wrap}
+  .report{margin:8px 0;border:1px solid #e3efef;border-radius:10px;background:#fbfefd;padding:9px 11px}
+  .rp-h{font-size:12.5px;font-weight:600;margin-bottom:5px;color:var(--ink)}
+  .rp-h .v-pass{color:var(--accent-ink)} .rp-h .v-re{color:var(--warn)}
+  .report ol{margin:4px 0 0;padding-left:18px}
+  .report li{font-size:12.5px;margin:5px 0;line-height:1.55}
+  .report .rw{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
   .sup{margin:10px 0 4px;border-top:1px dashed #dfeceb;padding-top:9px}
   .sup-h{font-size:12px;color:var(--muted);margin-bottom:6px}
   .sup input{width:100%;border:1px solid var(--line-strong);border-radius:9px;padding:7px 10px;
@@ -859,6 +865,26 @@ function stagesHtml(d) {
           <details class="think"><summary>思考过程（${(d.stages || []).length} 步）</summary><ul class="stages">${st}</ul></details>`;
 }
 
+function reportHtml(auditRes, optRes) {
+  let out = "";
+  if (auditRes && auditRes.report) {
+    const r = auditRes.report, iss = (r.issues || []);
+    out += `<div class="report"><div class="rp-h">检查报告 · <span class="${r.verdict === "pass" ? "v-pass" : "v-re"}">${esc(r.verdict)}</span>
+      · ${iss.length} 条 · ${auditRes.elapsed_ms}ms · ¥${Number((auditRes.usage||{}).cost_cny||0).toFixed(4)}</div>
+      <div>${esc(r.summary || "")}</div>
+      <ol>${iss.map(i => `<li><b>[${esc(i.severity)}]</b> ${esc(i.what)}
+        <span class="rw">定位：${esc(i.where)}<br>改法：${esc(i.fix)}</span></li>`).join("")}</ol></div>`;
+  }
+  if (optRes && optRes.report) {
+    const r = optRes.report, ss = (r.suggestions || []);
+    out += `<div class="report"><div class="rp-h">优化建议 · ${ss.length} 条 · ${optRes.elapsed_ms}ms · ¥${Number((optRes.usage||{}).cost_cny||0).toFixed(4)}</div>
+      <div>${esc(r.summary || "")}</div>
+      <ol>${ss.map(x => `<li><b>[${esc(x.priority)}]</b> ${esc(x.target)}
+        <span class="rw">因为：${esc(x.why)}<br>怎么改：${esc(x.how)}<br>怎么验：${esc(x.verify)}</span></li>`).join("")}</ol></div>`;
+  }
+  return out;
+}
+
 function traceHtml(d) {
   const calls = d.calls || [];
   if (!calls.length) return "";
@@ -893,6 +919,9 @@ function showDoc(d, bubble) {
         + `<details class="think"><summary>看哪几句没来源（共 ${((d.cite||{}).unsourced||[]).length} 句）</summary>
              <pre>${esc(((d.cite||{}).unsourced||[]).slice(0,6).join("\n"))}</pre></details>` : "")
     + `<p class="hint">右侧可切页签、复制或下载 .md。</p>`
+    + `<div class="rev"><button class="ghost" id="btnAudit">让检查模型审一遍</button>
+         <button class="ghost" id="btnOpt">让优化模型给建议</button></div>`
+    + `<div id="rep"></div>`
     + `<div class="sup">
          <div class="sup-h">这是底稿 —— 要补什么、改哪里，你说了算（AI 不替你定）</div>
          <input id="sup" placeholder="例如：加一个充电指示灯 / 换成 2 层 / 再算一下 1A 的压降">
@@ -903,6 +932,24 @@ function showDoc(d, bubble) {
            <button data-t="给出最坏情况与失效风险清单">风险清单</button>
          </div>
        </div>`;
+  const rep = bubble.querySelector("#rep");
+  const ba = bubble.querySelector("#btnAudit"), bo = bubble.querySelector("#btnOpt");
+  if (ba) ba.onclick = async () => {
+    ba.disabled = true; ba.textContent = "审查中（约 10~30 秒）…";
+    try {
+      const r = await apiAudit(LAST_MD, LAST_REQ);
+      rep.innerHTML = reportHtml(r, null) + rep.innerHTML;
+    } catch (e) { rep.innerHTML = `<p class="hint">审查失败：${esc(String(e.message || e))}</p>`; }
+    ba.disabled = false; ba.textContent = "让检查模型审一遍";
+  };
+  if (bo) bo.onclick = async () => {
+    bo.disabled = true; bo.textContent = "分析中…";
+    try {
+      const r = await apiOptimize();
+      rep.innerHTML = reportHtml(null, r) + rep.innerHTML;
+    } catch (e) { rep.innerHTML = `<p class="hint">优化模型失败：${esc(String(e.message || e))}</p>`; }
+    bo.disabled = false; bo.textContent = "让优化模型给建议";
+  };
   const box = bubble.querySelector(".sup");
   if (box) {
     const go = async (text) => {
@@ -1027,6 +1074,23 @@ async function discussNext(req, slots, qa, round, bubble, model) {
     bubble.innerHTML = `<p class="hint">讨论环节出错：${esc(String(e.message || e))}，直接出稿。</p>`;
     await finishApi(req, slots, bubble, model);
   }
+}
+
+async function apiAudit(md, message, model) {
+  const r = await fetch("/api/audit", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ md, message, model: model || "" })
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
+}
+
+async function apiOptimize() {
+  const r = await fetch("/api/optimize", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
 }
 
 async function apiDiscuss(message, qa, round, model) {

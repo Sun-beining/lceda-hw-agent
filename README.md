@@ -91,6 +91,20 @@ python -m forge run --requirement "一块锂电池供电的 555 呼吸灯板，T
 
 ---
 
+## 检查模型 / 优化模型已启用
+
+```bash
+curl -X POST localhost:8777/api/audit    -d '{"md":"<文档>","message":"<需求>"}'  # 检查模型审一遍
+curl -X POST localhost:8777/api/optimize -d '{}'                                  # 优化模型给建议
+```
+
+界面上每份文档下方有「让检查模型审一遍」「让优化模型给建议」两个按钮。
+**检查模型默认用另一家厂商**（如智谱 GLM-4-Flash），避免"自己批自己"。
+
+免费额度与注册步骤见 [`docs/免费模型_API_注册指引.md`](docs/免费模型_API_注册指引.md)。
+
+---
+
 ## 四本记忆（带上下文思考）
 
 四个角色各一本记忆（`.forge_memory/<role>.jsonl`，已 gitignore），每次调模型前自动注入：

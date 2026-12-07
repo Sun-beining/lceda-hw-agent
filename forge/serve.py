@@ -114,28 +114,89 @@ def _total_usage() -> Dict[str, Any]:
     }
 
 
-# ★ 官方文档（api-docs.deepseek.com/quick_start/pricing）：deepseek-chat /
-#   deepseek-reasoner 已于 2026-07-24 退役，请求会被路由到 V4.1-Flash。
-#   所以这里只列真实存在的两个名字，避免"选了 R1 其实还是 Flash"这种假选项。
-MODELS = [
-    {"id": "deepseek-flash", "label": "DeepSeek V4.1-Flash · 快/便宜", "role": "指导/组织",
-     "price_cny": {"in": 1.0, "out": 2.0}},
-    {"id": "deepseek-v4-pro", "label": "DeepSeek V4-Pro · 更强/贵 3 倍", "role": "指导/组织",
-     "price_cny": {"in": 3.0, "out": 6.0}},
+# ★ 多厂商配置：都走 OpenAI 兼容协议；key 从环境变量读（不落盘、不进仓库）
+#   价格只作估算，以各官网为准；free=True 表示有免费额度/长期免费档
+PROVIDERS = [
+    {"id": "deepseek", "name": "DeepSeek", "base": "https://api.deepseek.com",
+     "env": "DEEPSEEK_API_KEY",
+     "models": [{"id": "deepseek-flash", "label": "V4.1-Flash", "price_cny": {"in": 1, "out": 2}},
+                {"id": "deepseek-v4-pro", "label": "V4-Pro", "price_cny": {"in": 3, "out": 6}}]},
+    {"id": "zhipu", "name": "智谱", "base": "https://open.bigmodel.cn/api/paas/v4",
+     "env": "ZHIPU_API_KEY",
+     "models": [{"id": "glm-4-flash", "label": "GLM-4-Flash（长期免费）",
+                 "price_cny": {"in": 0, "out": 0}, "free": True},
+                {"id": "glm-4.6", "label": "GLM-4.6", "price_cny": {"in": 4, "out": 12}}]},
+    {"id": "siliconflow", "name": "硅基流动", "base": "https://api.siliconflow.cn/v1",
+     "env": "SILICONFLOW_API_KEY",
+     "models": [{"id": "Qwen/Qwen3-8B", "label": "Qwen3-8B（9B 以下免费）",
+                 "price_cny": {"in": 0, "out": 0}, "free": True},
+                {"id": "Qwen/Qwen3-235B-A22B-Instruct-2507", "label": "Qwen3-235B",
+                 "price_cny": {"in": 2, "out": 8}}]},
+    {"id": "dashscope", "name": "阿里百炼", "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+     "env": "DASHSCOPE_API_KEY",
+     "models": [{"id": "qwen-flash", "label": "Qwen-Flash（有免费额度）",
+                 "price_cny": {"in": 0.2, "out": 0.8}, "free": True}]},
+    {"id": "hunyuan", "name": "腾讯混元", "base": "https://api.hunyuan.cloud.tencent.com/v1",
+     "env": "HUNYUAN_API_KEY",
+     "models": [{"id": "hunyuan-lite", "label": "混元 Lite（有免费包）",
+                 "price_cny": {"in": 0, "out": 0}, "free": True}]},
 ]
 
 
+def all_models() -> List[Dict]:
+    """把所有厂商的模型摊平，标出是否已配 key、是否免费。"""
+    out = []
+    for pv in PROVIDERS:
+        has = bool(os.environ.get(pv["env"]))
+        for m in pv["models"]:
+            out.append({"id": m["id"], "label": "%s · %s" % (pv["name"], m["label"]),
+                        "provider": pv["id"], "provider_name": pv["name"],
+                        "free": bool(m.get("free")), "has_key": has,
+                        "price_cny": m.get("price_cny")})
+    return out
+
+
+def _provider_of(model_id: str) -> Optional[Dict]:
+    for pv in PROVIDERS:
+        for m in pv["models"]:
+            if m["id"] == model_id:
+                return pv
+    return None
+
+
+def _price_of(model_id: str) -> Dict[str, float]:
+    for pv in PROVIDERS:
+        for m in pv["models"]:
+            if m["id"] == model_id:
+                return m.get("price_cny") or {"in": 1, "out": 2}
+    return {"in": 1, "out": 2}
+
+
+def pick_role_models() -> Dict[str, str]:
+    """四个角色各用什么模型。设计原则：检查模型**不用**指导模型那家（独立审查）。"""
+    ready = [m for m in all_models() if m["has_key"]]
+    if not ready:
+        return {}
+    guide = next((m["id"] for m in ready if m["provider"] == "deepseek"), ready[0]["id"])
+    other = next((m for m in ready if m["provider"] != (_provider_of(guide) or {}).get("id")), None)
+    checker = other["id"] if other else guide
+    optim = other["id"] if other else guide
+    return {"guide": guide, "executor": guide, "checker": checker, "optimizer": optim}
+
+
 def _llm(system: str, user: str, timeout: int = 90, model: str = "",
-         thinking: bool = False) -> tuple:
+         thinking: bool = False, max_tokens: int = 4096) -> tuple:
     """调 DeepSeek。返回 (text, model, error)。没有 key 就直接返回错误，不假装。"""
-    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    pv = _provider_of(model) if model else PROVIDERS[0]
+    key = os.environ.get((pv or {}).get("env", "DEEPSEEK_API_KEY"), "").strip()
     if not key:
-        return "", "", "NO_KEY"
+        return "", "", "NO_KEY(%s)" % (pv or {}).get("env", "?")
+    base = (pv or {}).get("base", "https://api.deepseek.com")
     payload = {
         "model": model or "deepseek-flash",
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user}],
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
         # ★ 官方文档：thinking 默认开启(effort=high)；交付物要的是答案不是 CoT，
         #   所以文档生成显式关闭；thinking 模式下 temperature 无效，故只在非思考时设。
         "thinking": {"type": "enabled" if thinking else "disabled"},
@@ -144,7 +205,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         payload["temperature"] = 0.2
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        "https://api.deepseek.com/chat/completions", data=body,
+        base.rstrip("/") + "/chat/completions", data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
     t0 = time.time()
     try:
@@ -152,8 +213,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
             d = json.loads(r.read().decode("utf-8"))
         u = d.get("usage") or {}
         mid = d.get("model", "deepseek-flash")
-        price = next((m.get("price_cny") for m in MODELS if m["id"] == mid
-                      or m["id"] in mid), {"in": 1.0, "out": 2.0})
+        price = _price_of(mid)
         pin, pout = float(price.get("in", 1.0)), float(price.get("out", 2.0))
         cost = ((u.get("prompt_tokens") or 0) * pin + (u.get("completion_tokens") or 0) * pout) / 1e6
         msg = d["choices"][0].get("message") or {}
@@ -333,6 +393,119 @@ def discuss(message: str, qa: List[Dict], round_no: int = 2, model: str = "") ->
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
+AUDIT_SYSTEM = """你是「检查模型」，独立审查另一位模型（指导模型）写的硬件设计指导文件。
+你的立场是**挑毛病**，不是帮忙润色。
+
+审这几类：
+1. 技术错误（会让人做错的结论）
+2. 无依据的断言（尤其数字没有 [K-]/[CALC:]/[EXT:] 来源）
+3. 遗漏（这个需求明显该提却没提的：保护、去耦、热、ESD、工艺极限…）
+4. 自相矛盾（前后说法打架）
+5. 不可执行（说了等于没说，如"注意信号完整性"却不给判据）
+
+只输出 JSON：
+{"verdict":"pass|rework","summary":"一句话结论",
+ "issues":[{"severity":"high|mid|low","where":"定位到原文片段","what":"错在哪","fix":"怎么改"}]}
+不要重复原文，不要客套。"""
+
+
+def audit(md: str, message: str, model: str = "") -> Dict:
+    """检查模型开工：给指导模型的产出出审查报告。"""
+    if not model:
+        model = pick_role_models().get("checker", "")
+    _reset_calls()
+    t0 = time.time()
+    user = ("用户需求：%s\n\n待审文件（markdown）：\n%s" % (message, md[:9000]))
+    out, used, err = _llm(AUDIT_SYSTEM, user, timeout=300, model=model,
+                          thinking=True, max_tokens=8192)
+    if err and "EMPTY_CONTENT" in (err or ""):
+        out, used, err = _llm(AUDIT_SYSTEM, user, timeout=240, model=model,
+                              thinking=False, max_tokens=4096)
+    if err:
+        return {"ok": False, "error": err, "model": model, "calls": list(CALLS),
+                "usage": _total_usage(), "elapsed_ms": int((time.time() - t0) * 1000)}
+    d = _parse_json_loose(out) or {}
+    issues = d.get("issues") or []
+    rep = {
+        "verdict": d.get("verdict") or ("rework" if issues else "pass"),
+        "summary": str(d.get("summary") or "")[:300],
+        "issues": [{"severity": str(i.get("severity") or "mid"),
+                    "where": str(i.get("where") or "")[:160],
+                    "what": str(i.get("what") or "")[:300],
+                    "fix": str(i.get("fix") or "")[:300]} for i in issues[:12]],
+    }
+    try:
+        memory.append("checker", "audit", "审查指导模型产出",
+                      "verdict=%s issues=%d %s" % (rep["verdict"], len(rep["issues"]),
+                                                   rep["summary"][:120]),
+                      tags=[i["severity"] for i in rep["issues"]][:6])
+    except Exception:                                     # noqa: BLE001
+        pass
+    return {"ok": True, "model": used, "report": rep, "md": out,
+            "calls": list(CALLS), "usage": _total_usage(),
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+OPT_SYSTEM = """你是「优化模型」，负责让这个 agent 本身越来越好。
+你会拿到最近的运行数据：调用耗时/成本、引用率、知识库缺口、检查模型的判定、追问轮次。
+你的任务是给出**对 agent 自身**的优化建议（不是对用户电路的）。
+
+每条建议必须包含：
+- 改哪里（prompt / 流程 / 知识库条目 / 工具 / 判据阈值）
+- 为什么（引用数据里的具体现象）
+- 怎么验证改完有效（可执行的判据）
+- 优先级（P0 必做 / P1 应做 / P2 可延后）
+
+只输出 JSON：
+{"summary":"一句话","suggestions":[{"priority":"P0","target":"...","why":"...","how":"...","verify":"..."}]}"""
+
+
+def optimize(window: int = 12, model: str = "") -> Dict:
+    """优化模型开工：看运行数据，给 agent 自身的优化建议。"""
+    if not model:
+        model = pick_role_models().get("optimizer", "")
+    _reset_calls()
+    t0 = time.time()
+    stats = memory.stats()
+    checker_recent = memory.recent("checker", 5)
+    gaps = [m for m in memory.load("optimizer") if m.get("kind") == "gap"][-8:]
+    guide_recent = memory.recent("guide", 6)
+    data = {
+        "记忆条数": stats,
+        "最近检查结论": [{"key": m.get("key"), "value": m.get("value")[:160]} for m in checker_recent],
+        "知识库缺口": [{"key": m.get("key"), "value": m.get("value")[:80]} for m in gaps],
+        "最近指导记录": [{"kind": m.get("kind"), "key": m.get("key"),
+                          "value": m.get("value")[:100]} for m in guide_recent],
+    }
+    user = ("最近的运行数据（JSON）：\n%s\n\n请给出优化建议。" %
+            json.dumps(data, ensure_ascii=False, indent=1))
+    out, used, err = _llm(OPT_SYSTEM, user, timeout=300, model=model,
+                          thinking=True, max_tokens=8192)
+    if err and "EMPTY_CONTENT" in (err or ""):
+        out, used, err = _llm(OPT_SYSTEM, user, timeout=240, model=model,
+                              thinking=False, max_tokens=4096)
+    if err:
+        return {"ok": False, "error": err, "model": model, "calls": list(CALLS),
+                "usage": _total_usage(), "elapsed_ms": int((time.time() - t0) * 1000)}
+    d = _parse_json_loose(out) or {}
+    sug = d.get("suggestions") or []
+    rep = {"summary": str(d.get("summary") or "")[:300],
+           "suggestions": [{"priority": str(x.get("priority") or "P1"),
+                            "target": str(x.get("target") or "")[:160],
+                            "why": str(x.get("why") or "")[:300],
+                            "how": str(x.get("how") or "")[:300],
+                            "verify": str(x.get("verify") or "")[:200]} for x in sug[:10]]}
+    try:
+        memory.append("optimizer", "advice", "优化建议",
+                      "%d 条：%s" % (len(rep["suggestions"]), rep["summary"][:150]),
+                      tags=[x["priority"] for x in rep["suggestions"]][:6])
+    except Exception:                                     # noqa: BLE001
+        pass
+    return {"ok": True, "model": used, "report": rep, "md": out,
+            "calls": list(CALLS), "usage": _total_usage(),
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
 def _slot_fallback(message: str) -> List[Dict]:
     """兜底：内置 5 槽位（只在模型不可用时用，且会被标 fallback）。"""
     return [dict(s, impact="") for s in missing_slots(message, {})] or [dict(s, impact="") for s in SLOTS]
@@ -430,7 +603,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
 
     t = time.time()
     md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries),
-                         timeout=300, model=model, thinking=thinking)
+                         timeout=300, model=model, thinking=thinking, max_tokens=8192)
     stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
                          t, model=used or "-", error=err or ""))
 
@@ -528,7 +701,8 @@ class Handler(BaseHTTPRequestHandler):
                         "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY")),
                         "slots": len(SLOTS)})
         elif p == "/api/models":
-            self._json({"models": MODELS, "llm_key": bool(os.environ.get("DEEPSEEK_API_KEY"))})
+            self._json({"models": all_models(), "roles": pick_role_models(),
+                        "llm_key": any(m["has_key"] for m in all_models())})
         elif p == "/api/slots":
             self._json({"slots": SLOTS})
         elif p == "/api/memory":
@@ -545,7 +719,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss"):
+        if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss",
+                         "/api/audit", "/api/optimize"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -555,7 +730,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "bad json"}, 400)
             return
         msg = (body.get("message") or "").strip()
-        if not msg:
+        # optimize 不需要用户消息（它看的是运行数据）；其余接口必须有
+        if not msg and route != "/api/optimize" and route != "/api/pref":
             self._json({"error": "empty message"}, 400)
             return
         try:
@@ -568,6 +744,13 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     memory.user_set(k, v)
                     self._json({"ok": True, "pref": memory.user_all()})
+                return
+            if route == "/api/audit":
+                self._json(audit(body.get("md") or "", body.get("message") or "",
+                                 body.get("model") or ""))
+                return
+            if route == "/api/optimize":
+                self._json(optimize(int(body.get("window") or 12), body.get("model") or ""))
                 return
             if route == "/api/discuss":
                 self._json(discuss(msg, body.get("qa") or [],
