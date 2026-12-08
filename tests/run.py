@@ -57,6 +57,11 @@ r7 = basic.i2c_rise_time_ns(3300, 100)
 ok("I²C 3.3k+100pF ≈ 280ns 合规", r7["value"] < 300, r7["value"])
 r8 = basic.ne555_astable(10e3, 100e3, 10e-6)
 ok("555 10k/100k/10µ ≈ 0.686Hz", close(r8["value"], 0.6857, 0.01), r8["value"])
+r10 = basic.battery_runtime_h(500, 15)
+ok("500mAh / 15mA ≈ 33.3h", close(r10["value"], 33.33, 0.02), r10["value"])
+r11 = basic.battery_runtime_h(500, 15, 0.85)
+ok("算上 85% 效率 ≈ 28.3h", close(r11["value"], 28.33, 0.02), r11["value"])
+
 r9 = basic.diff_pair_note()
 ok("差分阻抗不给数字（只给结论）", r9["value"] == 0.0 and "场求解" in r9["formula"] + str(r9["assumptions"]))
 
@@ -71,11 +76,14 @@ CASES = [
     ("555 频率 占空比", ["K-ANALOG-001"]),
     ("线宽 载流 温升", ["K-ELEC-001"]),
     ("过孔 换层 回流孔", ["K-PCB-004"]),
+    ("555 锂电 停振 供电电压", ["K-PROTO-001"]),
+    ("呼吸灯 方波 渐变", ["K-PROTO-002"]),
+    ("续航 容量 平均电流", ["K-PROTO-004"]),
 ]
 for q, want in CASES:
     hits = [e["id"] for e in kb.search(q, 3)]
     ok("%-22s → %s" % (q[:20], ",".join(hits)), any(w in hits for w in want), hits)
-ok("知识库共 14 条", len(kb.load()) == 14, len(kb.load()))
+ok("知识库共 19 条（含 4 条 555/锂电原型）", len(kb.load()) == 19, len(kb.load()))
 ok("每条都有 evidence", all((e.get("evidence") or {}).get("source") for e in kb.load()))
 
 print()
@@ -197,6 +205,45 @@ try:
     ok("未知角色应报错", False)
 except ValueError:
     ok("未知角色报错（记忆也讲权限）", True)
+
+print()
+print("=" * 66)
+print("  [7] 常驻监控（优化模型的'眼睛'）")
+print("=" * 66)
+os.environ.setdefault("FORGE_MEMORY_DIR", _tmp)
+from forge import serve as sv            # noqa: E402
+
+sv.ACTIVITY.clear()
+sv.WATCH["_cooldown"].clear()
+ok("空窗口不报警", len(sv.watch_tick()) == 0)
+ok("空窗口指标为 0", sv.watch_metrics()["n"] == 0)
+
+# 正常：5 次成功、引用都过、耗时短
+for _ in range(5):
+    sv._record("ask", 8000, True, 2000, 0.004, cite_ok=True, model="m")
+ok("健康数据不报警", len(sv.watch_tick(now=1000)) == 0)
+
+# 引用失败率高
+sv.ACTIVITY.clear()
+for i in range(6):
+    sv._record("ask", 9000, True, 2000, 0.004, cite_ok=(i == 0), model="m")   # 5/6 失败
+fired = sv.watch_tick(now=2000)
+ok("引用失败率 >50% → 报'引用率低'", any(a["rule"] == "引用率低" for a in fired),
+   [a["rule"] for a in fired])
+
+# 冷却：同一告警 30 分钟内不重复
+fired2 = sv.watch_tick(now=2100)
+ok("冷却生效（不刷屏）", not any(a["rule"] == "引用率低" for a in fired2))
+
+# 错误率高
+sv.ACTIVITY.clear()
+for i in range(6):
+    sv._record("ask", 5000, i < 3, 1000, 0.002, cite_ok=True, model="m")
+fired3 = sv.watch_tick(now=99999)
+ok("错误率 >20% → 报'错误率高'", any(a["rule"] == "错误率高" for a in fired3),
+   [a["rule"] for a in fired3])
+ok("告警写进 optimizer 记忆",
+   any(m.get("kind") == "alert" for m in memory.load("optimizer")))
 
 print()
 print("=" * 66)

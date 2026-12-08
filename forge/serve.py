@@ -103,6 +103,155 @@ def _stage(name: str, t0: float, **extra) -> Dict:
 LAST_USAGE: Dict[str, Any] = {}
 CALLS: List[Dict[str, Any]] = []      # 本次请求的完整"干了什么"轨迹
 
+# ── 常驻监控（优化模型的"眼睛"）─────────────────────────────────
+from collections import deque
+
+ACTIVITY: "deque[Dict[str, Any]]" = deque(maxlen=300)
+WATCH: Dict[str, Any] = {"running": False, "interval": 300, "ticks": 0,
+                         "alerts": [], "last": None, "_cooldown": {}}
+ALERT_RULES = [
+    # (名字, 判定函数, 说明, 冷却秒)
+    ("错误率高", lambda m: m["n"] >= 5 and m["err_rate"] > 0.2,
+     "最近窗口里有超过 20% 的请求失败（模型/网络/参数）", 900),
+    ("引用率低", lambda m: m["n"] >= 3 and m["cite_fail_rate"] > 0.5,
+     "超过一半的产出引用不达标 —— 多半是知识库没覆盖这个领域", 1800),
+    ("单次成本偏高", lambda m: m["max_cost"] > 0.05,
+     "有一次请求花费超过 ¥0.05（可能开了深度思考或用了 Pro）", 1800),
+    ("响应过慢", lambda m: m["avg_ms"] > 60000,
+     "平均耗时超过 60s（思考模式 + 长文档）", 1800),
+]
+
+
+def _record(kind: str, ms: int, ok: bool = True, tokens: int = 0, cost: float = 0.0,
+            cite_ok: Optional[bool] = None, model: str = "", err: str = "") -> None:
+    ACTIVITY.append({"ts": round(time.time(), 1), "kind": kind, "ms": ms, "ok": ok,
+                     "tokens": tokens, "cost": cost, "cite_ok": cite_ok,
+                     "model": model, "err": err})
+
+
+def watch_metrics(window: int = 20) -> Dict[str, Any]:
+    items = list(ACTIVITY)[-window:]
+    n = len(items)
+    if not n:
+        return {"n": 0, "err_rate": 0.0, "cite_fail_rate": 0.0, "avg_ms": 0,
+                "max_cost": 0.0, "sum_cost": 0.0, "sum_tokens": 0}
+    cites = [i for i in items if i.get("cite_ok") is not None]
+    return {
+        "n": n,
+        "err_rate": sum(1 for i in items if not i["ok"]) / n,
+        "cite_fail_rate": (sum(1 for i in cites if not i["cite_ok"]) / len(cites)) if cites else 0.0,
+        "avg_ms": int(sum(i["ms"] for i in items) / n),
+        "max_cost": max(i["cost"] for i in items),
+        "sum_cost": round(sum(i["cost"] for i in items), 5),
+        "sum_tokens": sum(i["tokens"] for i in items),
+    }
+
+
+def watch_tick(now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """跑一轮检查。命中规则就记一条告警（带冷却，避免刷屏）。"""
+    now = now or time.time()
+    m = watch_metrics()
+    WATCH["ticks"] += 1
+    WATCH["last"] = m
+    fired = []
+    for name, cond, why, cd in ALERT_RULES:
+        try:
+            hit = cond(m)
+        except Exception:                                 # noqa: BLE001
+            hit = False
+        if not hit:
+            continue
+        if now - WATCH["_cooldown"].get(name, 0) < cd:
+            continue
+        WATCH["_cooldown"][name] = now
+        a = {"ts": round(now, 1), "rule": name, "why": why, "metrics": m}
+        WATCH["alerts"].append(a)
+        WATCH["alerts"] = WATCH["alerts"][-50:]
+        fired.append(a)
+        try:
+            memory.append("optimizer", "alert", name,
+                          "%s｜窗口 n=%d 错误率 %.0f%% 引用失败 %.0f%% 均耗时 %dms 花费 ¥%.4f"
+                          % (why, m["n"], m["err_rate"] * 100, m["cite_fail_rate"] * 100,
+                             m["avg_ms"], m["sum_cost"]))
+        except Exception:                                 # noqa: BLE001
+            pass
+    return fired
+
+
+def _watch_loop(interval: int) -> None:
+    while WATCH["running"]:
+        try:
+            watch_tick()
+        except Exception:                                 # noqa: BLE001
+            pass
+        for _ in range(int(interval)):
+            if not WATCH["running"]:
+                break
+            time.sleep(1)
+
+
+def watch_start(interval: int = 300) -> Dict[str, Any]:
+    WATCH["interval"] = max(30, int(interval))
+    if not WATCH["running"]:
+        WATCH["running"] = True
+        import threading
+        threading.Thread(target=_watch_loop, args=(WATCH["interval"],), daemon=True).start()
+    return {"running": True, "interval": WATCH["interval"]}
+
+
+def watch_stop() -> Dict[str, Any]:
+    WATCH["running"] = False
+    return {"running": False}
+
+
+def daily_report() -> Dict[str, Any]:
+    """出一份日报：指标 + 优化模型的建议 + 缺口队列，落盘到 .forge_memory/reports/。"""
+    m = watch_metrics(50)
+    opt = optimize(12)
+    gaps = [x for x in memory.load("optimizer") if x.get("kind") == "gap"][-10:]
+    alerts = WATCH["alerts"][-10:]
+    lines = ["# 优化模型日报 · %s" % time.strftime("%Y-%m-%d %H:%M"), "",
+             "## 一、运行指标（最近 50 次调用）", "",
+             "| 指标 | 值 |", "|---|---|",
+             "| 请求数 | %d |" % m["n"],
+             "| 错误率 | %.0f%% |" % (m["err_rate"] * 100),
+             "| 引用失败率 | %.0f%% |" % (m["cite_fail_rate"] * 100),
+             "| 平均耗时 | %d ms |" % m["avg_ms"],
+             "| 累计 token | %d |" % m["sum_tokens"],
+             "| 累计花费 | ¥%.4f |" % m["sum_cost"], ""]
+    if alerts:
+        lines += ["## 二、告警", ""]
+        lines += ["- [%s] %s" % (a["rule"], a["why"]) for a in alerts]
+        lines.append("")
+    if gaps:
+        lines += ["## 三、知识库缺口（待补）", ""]
+        seen = set()
+        for g in gaps:
+            v = g.get("value", "")[:80]
+            if v in seen:
+                continue
+            seen.add(v)
+            cnt = sum(1 for x in gaps if x.get("value") == g.get("value"))
+            hits = kb.search(v, 1)
+            cov = ""
+            if hits and (hits[0].get("_score") or 0) >= 3:
+                cov = "　→ 已有条目 %s（可能已覆盖）" % hits[0]["id"]
+            lines.append("- %s（出现 %d 次）%s" % (v, cnt, cov))
+        lines.append("")
+    rep = opt.get("report") or {}
+    lines += ["## 四、优化建议（模型给出）", "", rep.get("summary") or ""]
+    for x in (rep.get("suggestions") or []):
+        lines += ["", "### [%s] %s" % (x["priority"], x["target"]),
+                  "- 因为：%s" % x["why"], "- 怎么改：%s" % x["how"], "- 怎么验：%s" % x["verify"]]
+    md = "\n".join(lines) + "\n"
+    d = memory.ROOT / "reports"
+    d.mkdir(parents=True, exist_ok=True)
+    fp = d / ("%s.md" % time.strftime("%Y-%m-%d"))
+    fp.write_text(md, encoding="utf-8")
+    return {"md": md, "path": str(fp), "metrics": m,
+            "usage": opt.get("usage"), "model": opt.get("model"),
+            "elapsed_ms": opt.get("elapsed_ms")}
+
 
 def _reset_calls() -> None:
     CALLS.clear()
@@ -361,8 +510,11 @@ def clarify(message: str, model: str = "") -> Dict:
                       "；".join(q["q"][:30] for q in out)[:400])
     except Exception:                                     # noqa: BLE001
         pass
+    _u = _total_usage()
+    _record("clarify", int((time.time() - t0) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
     return {"kind": "ask", "questions": out, "dynamic": True, "fallback": False,
-            "model": used, "usage": _total_usage(), "calls": list(CALLS),
+            "model": used, "usage": _u, "calls": list(CALLS),
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -415,8 +567,11 @@ def discuss(message: str, qa: List[Dict], round_no: int = 2, model: str = "") ->
                     "why": str(q.get("why") or ""), "impact": str(q.get("impact") or ""),
                     "opts": [str(o) for o in (q.get("opts") or [])][:5] or ["是", "否", "还没定"],
                     "gate": ""})
+    _u = _total_usage()
+    _record("discuss", int((time.time() - t0) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
     return {"ok": True, "ready": not out, "questions": out,
-            "round": round_no, "calls": list(CALLS), "usage": _total_usage(),
+            "round": round_no, "calls": list(CALLS), "usage": _u,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -468,8 +623,11 @@ def audit(md: str, message: str, model: str = "") -> Dict:
                       tags=[i["severity"] for i in rep["issues"]][:6])
     except Exception:                                     # noqa: BLE001
         pass
+    _u = _total_usage()
+    _record("audit", int((time.time() - t0) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
     return {"ok": True, "model": used, "report": rep, "md": out,
-            "calls": list(CALLS), "usage": _total_usage(),
+            "calls": list(CALLS), "usage": _u,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -528,8 +686,11 @@ def optimize(window: int = 12, model: str = "") -> Dict:
                       tags=[x["priority"] for x in rep["suggestions"]][:6])
     except Exception:                                     # noqa: BLE001
         pass
+    _u = _total_usage()
+    _record("optimize", int((time.time() - t0) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
     return {"ok": True, "model": used, "report": rep, "md": out,
-            "calls": list(CALLS), "usage": _total_usage(),
+            "calls": list(CALLS), "usage": _u,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -669,7 +830,11 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
                       tags=["cite"])
     except Exception:                                     # noqa: BLE001
         pass
-    return {"kind": "doc", "md": md, "model": used, "usage": _total_usage(),
+    _u = _total_usage()
+    _record("ask", int((time.time() - t_all) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
+            cite_ok=c.ok, model=used)
+    return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
@@ -732,6 +897,10 @@ class Handler(BaseHTTPRequestHandler):
                         "llm_key": any(m["has_key"] for m in all_models())})
         elif p == "/api/slots":
             self._json({"slots": SLOTS})
+        elif p == "/api/watch":
+            self._json({"running": WATCH["running"], "interval": WATCH["interval"],
+                        "ticks": WATCH["ticks"], "metrics": watch_metrics(50),
+                        "alerts": WATCH["alerts"][-10:]})
         elif p == "/api/memory":
             role = "guide"
             if "role=" in self.path:
@@ -747,7 +916,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         route = self.path.split("?")[0]
         if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss",
-                         "/api/audit", "/api/optimize"):
+                         "/api/audit", "/api/optimize",
+                         "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -758,7 +928,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         msg = (body.get("message") or "").strip()
         # optimize 不需要用户消息（它看的是运行数据）；其余接口必须有
-        if not msg and route != "/api/optimize" and route != "/api/pref":
+        if (not msg and route not in ("/api/optimize", "/api/pref",
+                                      "/api/watch/start", "/api/watch/stop", "/api/watch/report")):
             self._json({"error": "empty message"}, 400)
             return
         try:
@@ -771,6 +942,15 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     memory.user_set(k, v)
                     self._json({"ok": True, "pref": memory.user_all()})
+                return
+            if route == "/api/watch/start":
+                self._json(watch_start(int(body.get("interval") or 300)))
+                return
+            if route == "/api/watch/stop":
+                self._json(watch_stop())
+                return
+            if route == "/api/watch/report":
+                self._json(daily_report())
                 return
             if route == "/api/audit":
                 self._json(audit(body.get("md") or "", body.get("message") or "",
@@ -802,6 +982,8 @@ def main(argv=None) -> int:
     print("  知识库 %d 条 · 计算器 %d 支 · 模型 key %s"
           % (len(kb.load()), len(calc.ALL), "有" if _env("DEEPSEEK_API_KEY") else "无（将降级）"))
     print("  记忆：%s" % memory.stats())
+    watch_start(300)
+    print("  监控：已启动（每 300s 巡检一次；POST /api/watch/report 出日报）")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

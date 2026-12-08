@@ -209,6 +209,7 @@
     <label class="chk" title="打开后模型会先推理再作答，能看到思考过程，但慢 2~3 倍">
       <input type="checkbox" id="think"> 深度思考
     </label>
+    <div class="pill" id="watch" title="优化模型的常驻监控：每 5 分钟巡检一次">监控 …</div>
     <div class="pill" id="mem" title="四个角色各自的记忆条数">记忆 …</div>
     <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
   </header>
@@ -781,6 +782,17 @@ const SERVED = location.protocol.indexOf("http") === 0;
   const el = document.getElementById("mode");
   if (!el) return;
   if (!SERVED) { el.innerHTML = '<span class="dot"></span>本地规则模式 · 无后端'; el.title = "双击 HTML 打开时无法调用后端"; return; }
+  const loadWatch = () => fetch("/api/watch").then(r => r.json()).then(w => {
+    const el = document.getElementById("watch");
+    if (!el) return;
+    const m = w.metrics || {};
+    el.textContent = (w.running ? "监控中" : "监控停") + " · 巡检 " + w.ticks
+      + " 次 · 近50次 ¥" + Number(m.sum_cost || 0).toFixed(4)
+      + (w.alerts && w.alerts.length ? " · 告警 " + w.alerts.length : "");
+    el.style.color = (w.alerts && w.alerts.length) ? "var(--warn)" : "";
+  }).catch(() => {});
+  loadWatch(); setInterval(loadWatch, 60000);
+
   fetch("/api/memory").then(r => r.json()).then(d => {
     const el = document.getElementById("mem");
     if (el && d.stats) {
@@ -920,7 +932,8 @@ function showDoc(d, bubble) {
              <pre>${esc(((d.cite||{}).unsourced||[]).slice(0,6).join("\n"))}</pre></details>` : "")
     + `<p class="hint">右侧可切页签、复制或下载 .md。</p>`
     + `<div class="rev"><button class="ghost" id="btnAudit">让检查模型审一遍</button>
-         <button class="ghost" id="btnOpt">让优化模型给建议</button></div>`
+         <button class="ghost" id="btnOpt">让优化模型给建议</button>
+         <button class="ghost" id="btnDaily">出优化日报</button></div>`
     + `<div id="rep"></div>`
     + `<div class="sup">
          <div class="sup-h">这是底稿 —— 要补什么、改哪里，你说了算（AI 不替你定）</div>
@@ -949,6 +962,17 @@ function showDoc(d, bubble) {
       rep.innerHTML = reportHtml(null, r) + rep.innerHTML;
     } catch (e) { rep.innerHTML = `<p class="hint">优化模型失败：${esc(String(e.message || e))}</p>`; }
     bo.disabled = false; bo.textContent = "让优化模型给建议";
+  };
+  const bd = bubble.querySelector("#btnDaily");
+  if (bd) bd.onclick = async () => {
+    bd.disabled = true; bd.textContent = "生成日报中…";
+    try {
+      const r = await apiDaily();
+      rep.innerHTML = `<div class="report"><div class="rp-h">优化日报 · ${r.elapsed_ms}ms
+        · ¥${Number((r.usage||{}).cost_cny||0).toFixed(4)}</div>
+        <div style="max-height:320px;overflow:auto">${mdBlock(r.md || "")}</div></div>` + rep.innerHTML;
+    } catch (e) { rep.innerHTML = `<p class="hint">日报失败：${esc(String(e.message || e))}</p>`; }
+    bd.disabled = false; bd.textContent = "出优化日报";
   };
   const box = bubble.querySelector(".sup");
   if (box) {
@@ -1080,6 +1104,14 @@ async function apiAudit(md, message, model) {
   const r = await fetch("/api/audit", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ md, message, model: model || "" })
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
+}
+
+async function apiDaily() {
+  const r = await fetch("/api/watch/report", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();

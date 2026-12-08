@@ -104,6 +104,19 @@ def ne555_astable(r1_ohm: float, r2_ohm: float, c_f: float) -> Dict[str, Any]:
                 "TI NE555 datasheet SLFS022")
 
 
+def battery_runtime_h(capacity_mah: float, avg_current_ma: float,
+                      efficiency: float = 1.0) -> Dict[str, Any]:
+    """续航粗估：t = 容量 ÷ 平均电流（效率 <1 时乘进去）。"""
+    if avg_current_ma <= 0:
+        raise ValueError("avg_current_ma 必须 > 0")
+    hours = capacity_mah * max(min(efficiency, 1.0), 0.1) / avg_current_ma
+    return _ret(hours, "h", "t = C(mAh) / I_avg(mA) × 效率",
+                {"capacity_mah": capacity_mah, "avg_current_ma": avg_current_ma,
+                 "efficiency": efficiency},
+                ["平均电流按占空比折算", "不含温升与老化", "DC-DC 效率按 0.8~0.9 代入"],
+                "通用电池应用口径")
+
+
 ALL = {
     "trace_width_ipc2221": trace_width_ipc2221,
     "microstrip_z0": microstrip_z0,
@@ -112,4 +125,5 @@ ALL = {
     "voltage_drop_mv": voltage_drop_mv,
     "i2c_rise_time_ns": i2c_rise_time_ns,
     "ne555_astable": ne555_astable,
+    "battery_runtime_h": battery_runtime_h,
 }

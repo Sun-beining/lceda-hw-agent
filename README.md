@@ -91,6 +91,21 @@ python -m forge run --requirement "一块锂电池供电的 555 呼吸灯板，T
 
 ---
 
+## 常驻监控与优化日报
+
+```bash
+curl localhost:8777/api/watch                 # 监控状态 + 近50次指标 + 最近告警
+curl -X POST localhost:8777/api/watch/report  # 立即出日报（落盘 .forge_memory/reports/）
+```
+
+- 服务启动即自动巡检（每 300s），4 条规则：错误率 / 引用率 / 单次成本 / 响应时长
+- 同一告警有冷却（15~30 分钟），不会刷屏
+- 日报含：运行指标 · 告警 · **知识库缺口（标注是否已覆盖）** · 优化建议
+
+详见 [`docs/监控与日报.md`](docs/监控与日报.md)。
+
+---
+
 ## 检查模型 / 优化模型已启用
 
 ```bash

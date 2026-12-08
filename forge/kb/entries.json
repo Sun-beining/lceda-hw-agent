@@ -6,10 +6,20 @@
     "claim": "外层 1oz 铜、允许 10°C 温升时，1A 约需 0.30mm 线宽；内层散热差，同电流约需 2 倍宽度。",
     "when": "常规 FR4、自然对流、铜厚 1oz(35µm)、单根走线；不适用于铜皮大面积铺铜或强制风冷。",
     "why": "电阻发热与散热面积决定温升；IPC-2221 把 I、ΔT、截面积 A 拟合成 I = k·ΔT^0.44·A^0.725，外层 k=0.048、内层 k=0.024。",
-    "evidence": {"source": "IPC-2221B 6.2 图表法", "locator": "Figure 6-4（外层）/ 6-5（内层）", "confidence": "A"},
+    "evidence": {
+      "source": "IPC-2221B 6.2 图表法",
+      "locator": "Figure 6-4（外层）/ 6-5（内层）",
+      "confidence": "A"
+    },
     "counter_example": "1A 用 0.2mm 内层走线：算得温升约 25°C，长期发热会让阻焊变色。",
     "calc": "trace_width_ipc2221",
-    "tags": ["线宽", "载流", "IPC-2221", "温升", "电源"]
+    "tags": [
+      "线宽",
+      "载流",
+      "IPC-2221",
+      "温升",
+      "电源"
+    ]
   },
   {
     "id": "K-ELEC-002",
@@ -18,10 +28,19 @@
     "claim": "去耦有效性由「电容—电源脚—地」的回路电感决定，不是由容值决定；距离每增加 1mm，回路电感增加约 1nH，10MHz 以上旁路能力显著下降。",
     "when": "数字 IC 的高频去耦；对低频纹波，容值仍是主导。",
     "why": "电容阻抗 Z = ESR + jωL + 1/(jωC)，高频时 ωL 主导；回路面积越大 L 越大，电容就变成「一根天线」。",
-    "evidence": {"source": "Henry Ott, Electromagnetic Compatibility Engineering, Ch.11", "locator": "11.2 去耦电容布局", "confidence": "A"},
+    "evidence": {
+      "source": "Henry Ott, Electromagnetic Compatibility Engineering, Ch.11",
+      "locator": "11.2 去耦电容布局",
+      "confidence": "A"
+    },
     "counter_example": "0.1µF 放在离引脚 10mm 处：等效串联电感约 10nH，在 100MHz 时 Z≈6Ω，等于没放。",
     "calc": null,
-    "tags": ["去耦", "回路电感", "电源完整", "PDN"]
+    "tags": [
+      "去耦",
+      "回路电感",
+      "电源完整",
+      "PDN"
+    ]
   },
   {
     "id": "K-ELEC-003",
@@ -30,10 +49,20 @@
     "claim": "作为受电设备，CC1 与 CC2 必须各自通过 5.1kΩ(±10%) 下拉到 GND；只接一个或都不接，充电器不会对外供电。",
     "when": "USB Type-C 受电（sink）且不使用 PD 协议芯片的场合；若用 PD 控制器，则由控制器完成 CC 通信。",
     "why": "源端通过 CC 上的 Rd 检测到「有设备接入」，才闭合 VBUS；Rd=5.1k 对应默认 500mA/900mA 档位声明。",
-    "evidence": {"source": "USB Type-C Cable and Connector Specification R2.0", "locator": "4.5.1.2.1 Rd 5.1kΩ", "confidence": "A"},
+    "evidence": {
+      "source": "USB Type-C Cable and Connector Specification R2.0",
+      "locator": "4.5.1.2.1 Rd 5.1kΩ",
+      "confidence": "A"
+    },
     "counter_example": "本项目 case1 第一版漏了这两颗电阻 —— ERC 不报错（引脚悬空被当作未用），但实物插上 Type-C 完全没电。",
     "calc": null,
-    "tags": ["Type-C", "CC", "受电", "5.1k", "上电无反应"]
+    "tags": [
+      "Type-C",
+      "CC",
+      "受电",
+      "5.1k",
+      "上电无反应"
+    ]
   },
   {
     "id": "K-ANALOG-001",
@@ -42,10 +71,20 @@
     "claim": "f = 1.44 / ((R1 + 2·R2)·C)，占空比 D = (R1+R2)/(R1+2·R2)。R1=10k、R2=100k、C=10µF 时 f≈0.69Hz，D≈52%。",
     "when": "标准双电阻无稳态接法（DISCH 接 R1/R2 之间，THRES 与 TRIG 短接）；不考虑电源电压与温度漂移。",
     "why": "电容在 1/3Vcc 与 2/3Vcc 之间充放电，充电路径 R1+R2、放电路径 R2，时间常数决定周期。",
-    "evidence": {"source": "TI NE555 datasheet (SLFS022)", "locator": "Application Information: astable operation", "confidence": "A"},
+    "evidence": {
+      "source": "TI NE555 datasheet (SLFS022)",
+      "locator": "Application Information: astable operation",
+      "confidence": "A"
+    },
     "counter_example": "想要 50% 占空比却只用两个电阻：做不到，必须加二极管或改用 CMOS 版本。",
     "calc": "ne555_astable",
-    "tags": ["555", "振荡", "频率", "占空比", "定时"]
+    "tags": [
+      "555",
+      "振荡",
+      "频率",
+      "占空比",
+      "定时"
+    ]
   },
   {
     "id": "K-ANALOG-002",
@@ -54,10 +93,19 @@
     "claim": "闭环带宽 ≈ GBW / 噪声增益；单位增益稳定之外还要看相位裕度，容性负载会进一步吃掉裕度。",
     "when": "电压反馈运放、小信号；大信号还受压摆率 SR 限制：f_max ≈ SR/(2π·Vpk)。",
     "why": "开环增益以 -20dB/dec 下降，闭环增益与带宽乘积近似恒定；这就是「主频不够，任务跑不完」的模拟版本。",
-    "evidence": {"source": "TI Op Amps for Everyone, Ch.10", "locator": "10.3 增益带宽积", "confidence": "A"},
+    "evidence": {
+      "source": "TI Op Amps for Everyone, Ch.10",
+      "locator": "10.3 增益带宽积",
+      "confidence": "A"
+    },
     "counter_example": "GBW=1MHz、闭环增益 100 → 带宽只有 10kHz；用它放 20kHz 音频会明显衰减。",
     "calc": null,
-    "tags": ["运放", "GBW", "带宽", "压摆率"]
+    "tags": [
+      "运放",
+      "GBW",
+      "带宽",
+      "压摆率"
+    ]
   },
   {
     "id": "K-DIGI-001",
@@ -66,10 +114,19 @@
     "claim": "上升时间 tr ≈ 0.8473·Rp·Cb；400kHz 快速模式要求 tr ≤ 300ns，所以 Rp·Cb ≤ 354ns。Cb=100pF 时 Rp ≤ 3.5kΩ。",
     "when": "标准/快速模式 I²C（100k/400kHz），开漏总线；不含 Fast-mode Plus（1MHz）与时钟拉伸场景。",
     "why": "上拉是 RC 充电，边沿是 RC 曲线的一段；总线电容来自走线、引脚与器件。",
-    "evidence": {"source": "NXP UM10204 I²C-bus specification", "locator": "7.1 上拉电阻计算 / Table 10", "confidence": "A"},
+    "evidence": {
+      "source": "NXP UM10204 I²C-bus specification",
+      "locator": "7.1 上拉电阻计算 / Table 10",
+      "confidence": "A"
+    },
     "counter_example": "4.7k + 100pF → tr≈398ns，超过 400kHz 限值，示波器上能看到边沿明显变圆。",
     "calc": "i2c_rise_time",
-    "tags": ["I2C", "上拉", "上升沿", "总线电容"]
+    "tags": [
+      "I2C",
+      "上拉",
+      "上升沿",
+      "总线电容"
+    ]
   },
   {
     "id": "K-PCB-001",
@@ -78,10 +135,19 @@
     "claim": "平行走线中心距从 1W 拉到 3W，近端串扰约下降 10~15dB；要再低必须加地线或换层。",
     "when": "微带/带状线、平行长度 > 5 倍线宽；短平行段（<2W 长度）影响很小。",
     "why": "互容与互感随间距近似按 1/(1+(s/h)²) 衰减；同时与平行长度成正比。",
-    "evidence": {"source": "Johnson & Graham, High-Speed Digital Design", "locator": "Ch.5 crosstalk", "confidence": "B"},
+    "evidence": {
+      "source": "Johnson & Graham, High-Speed Digital Design",
+      "locator": "Ch.5 crosstalk",
+      "confidence": "B"
+    },
     "counter_example": "两根 100mm 平行线只拉到 2W：串扰仍可能有 5~8%，足以让高阻节点误触发。",
     "calc": null,
-    "tags": ["串扰", "3W", "间距", "平行走线"]
+    "tags": [
+      "串扰",
+      "3W",
+      "间距",
+      "平行走线"
+    ]
   },
   {
     "id": "K-PCB-002",
@@ -90,10 +156,20 @@
     "claim": "信号回流集中在信号线正下方的平面；一旦跨越平面裂缝，回流被迫绕行，环路面积暴增，表现为 EMI 上升、边沿变缓、误码。",
     "when": "所有有参考平面的走线；尤其是时钟、差分对、开关电源反馈。",
     "why": "回流电流分布使回路电感最小；高频时电感阻抗主导，绕行等于加了一个大电感。",
-    "evidence": {"source": "Henry Ott, EMC Engineering, Ch.10", "locator": "10.2 回流电流路径", "confidence": "A"},
+    "evidence": {
+      "source": "Henry Ott, EMC Engineering, Ch.10",
+      "locator": "10.2 回流电流路径",
+      "confidence": "A"
+    },
     "counter_example": "USB 差分对跨过地平面开槽：眼图闭合、枚举失败，但 DRC 通常不报错。",
     "calc": null,
-    "tags": ["回流", "跨分割", "参考面", "EMI", "地平面"]
+    "tags": [
+      "回流",
+      "跨分割",
+      "参考面",
+      "EMI",
+      "地平面"
+    ]
   },
   {
     "id": "K-PCB-003",
@@ -102,10 +178,20 @@
     "claim": "外层微带（一侧空气、一侧介质）与内层带状线（上下都介质）在同样线宽下阻抗差 20% 以上，不能套用同一组线宽。",
     "when": "需要控阻抗的走线；微带还要考虑绿油导致的等效 Er 上升。",
     "why": "电场分布不同：微带有一半能量在空气里，带状线全在介质里，等效介电常数不同。",
-    "evidence": {"source": "IPC-2141A / Hammerstad & Jensen (1980)", "locator": "微带与带状线闭式解", "confidence": "A"},
+    "evidence": {
+      "source": "IPC-2141A / Hammerstad & Jensen (1980)",
+      "locator": "微带与带状线闭式解",
+      "confidence": "A"
+    },
     "counter_example": "按内层带状线算出的 0.2mm 线宽去做外层微带，实测阻抗会偏高 8~12Ω。",
     "calc": "microstrip_z0",
-    "tags": ["阻抗", "微带", "带状线", "叠层", "受控阻抗"]
+    "tags": [
+      "阻抗",
+      "微带",
+      "带状线",
+      "叠层",
+      "受控阻抗"
+    ]
   },
   {
     "id": "K-PCB-004",
@@ -114,10 +200,19 @@
     "claim": "信号打过孔换层时，回流也要换层；回流过孔与信号过孔的距离应尽量小（<1mm），否则在过孔处形成大开环。",
     "when": "有参考平面的多层板；2 层板若两面都是地，同样适用。",
     "why": "过孔是电感不连续点，回流若不能就近换层，会绕到最近的缝合孔，形成额外环路。",
-    "evidence": {"source": "Eric Bogatin, Signal and Power Integrity - Simplified", "locator": "Ch.8 过孔与回流", "confidence": "B"},
+    "evidence": {
+      "source": "Eric Bogatin, Signal and Power Integrity - Simplified",
+      "locator": "Ch.8 过孔与回流",
+      "confidence": "B"
+    },
     "counter_example": "USB 差分换层不带回流孔：TDR 上看到明显突起，高速时误码率上升。",
     "calc": null,
-    "tags": ["过孔", "回流孔", "换层", "信号完整"]
+    "tags": [
+      "过孔",
+      "回流孔",
+      "换层",
+      "信号完整"
+    ]
   },
   {
     "id": "K-PROC-001",
@@ -126,10 +221,20 @@
     "claim": "常规双面/多层板：最小线宽/间距 0.1mm(4mil)，最小机械钻孔 0.2mm，最小过孔 0.3/0.5mm(孔/盘)，板厚 1.6mm 常见。",
     "when": "标准工艺、无特殊说明；HDI、阻抗板、厚铜板另有规则。",
     "why": "工艺极限决定设计下限；超出极限不是「能不能做」，而是「要加钱/换工艺」。",
-    "evidence": {"source": "嘉立创官网工艺能力页（需下单前复核）", "locator": "PCB 工艺参数", "confidence": "C"},
+    "evidence": {
+      "source": "嘉立创官网工艺能力页（需下单前复核）",
+      "locator": "PCB 工艺参数",
+      "confidence": "C"
+    },
     "counter_example": "0.1mm 线宽做 1oz 铜：蚀刻公差占比过大，良率下降、价格上升。",
     "calc": null,
-    "tags": ["工艺", "线宽", "孔径", "DFM", "下单"]
+    "tags": [
+      "工艺",
+      "线宽",
+      "孔径",
+      "DFM",
+      "下单"
+    ]
   },
   {
     "id": "K-LESSON-001",
@@ -138,10 +243,19 @@
     "claim": "漏 5.1k 下拉时，ERC 不会报错（引脚「未连接」可以合法），但实物插上 Type-C 完全不上电。",
     "when": "所有 Type-C 受电设计；评审/自查时不必依赖 ERC，要单独查这张清单。",
     "why": "ERC 检查的是电气规则（短路/浮空/驱动冲突），不检查「协议身份声明」这类功能约定。",
-    "evidence": {"source": "本项目 case1 实测（2026-12-07）", "locator": "docs/布局与三重校验.md 第九节", "confidence": "A"},
+    "evidence": {
+      "source": "本项目 case1 实测（2026-12-07）",
+      "locator": "docs/布局与三重校验.md 第九节",
+      "confidence": "A"
+    },
     "counter_example": "以为「ERC 0 就没问题」，把板子发出去打样 —— 回来发现插上没反应。",
     "calc": null,
-    "tags": ["坑", "Type-C", "ERC盲区", "上电无反应"]
+    "tags": [
+      "坑",
+      "Type-C",
+      "ERC盲区",
+      "上电无反应"
+    ]
   },
   {
     "id": "K-LESSON-002",
@@ -150,10 +264,19 @@
     "claim": "同时用 Wire.add({net}) 和 addNetLabel 会给同一根线两个 NET 属性；重合处被合并、不重合处叠加，导致「总数正确但每条网的归属错」。",
     "when": "用 Source API 批量连线时；判断依据必须是「逐条网的数量」，不是「总数」。",
     "why": "API 的 ok=true 只代表调用成功，不代表语义正确 —— 这与「验证器会撒谎」是同一类问题。",
-    "evidence": {"source": "本项目 case1 实测（2026-12-07）", "locator": "docs/布局与三重校验.md 第八节", "confidence": "A"},
+    "evidence": {
+      "source": "本项目 case1 实测（2026-12-07）",
+      "locator": "docs/布局与三重校验.md 第八节",
+      "confidence": "A"
+    },
     "counter_example": "41 根线 41 个标号，总数完美；实际 VBAT -1、CTRL +1 —— 板子做出来就是错的。",
     "calc": null,
-    "tags": ["坑", "网络", "API语义", "验证"]
+    "tags": [
+      "坑",
+      "网络",
+      "API语义",
+      "验证"
+    ]
   },
   {
     "id": "K-LESSON-003",
@@ -162,9 +285,131 @@
     "claim": "需求里写 3.3V 只说明电压，不说明电从哪来（电池/DCDC/适配器），不能据此跳过供电来源的追问。",
     "when": "需求解析阶段；任何「看起来已给出」的参数都要检查它是否真的回答了问题。",
     "why": "参数与问题不是一一对应：电压、电流、来源是三个不同的槽位，缺一个结论就会错。",
-    "evidence": {"source": "本项目 S1 测试（2026-12-07）", "locator": "web/test_generator.js 第 2 组断言", "confidence": "A"},
+    "evidence": {
+      "source": "本项目 S1 测试（2026-12-07）",
+      "locator": "web/test_generator.js 第 2 组断言",
+      "confidence": "A"
+    },
     "counter_example": "用户说「3.3V 供电」，我们就不问来源 → 后面的输入保护/防反接建议全部落空。",
     "calc": null,
-    "tags": ["坑", "需求", "歧义", "S1"]
+    "tags": [
+      "坑",
+      "需求",
+      "歧义",
+      "S1"
+    ]
+  },
+  {
+    "id": "K-PROTO-001",
+    "domain": "prototype",
+    "title": "555 直挂锂电池会停振：NE555 最低 4.5V，锂电放到 4.2V 以下就危险",
+    "claim": "双极型 NE555 的工作电压下限是 4.5V；单节锂电是 3.0~4.2V。直挂时电池一旦跌到 4.5V 以下（还有大量电量），555 就停振或输出异常。要直挂必须换 CMOS 555（TLC555/LMC555，下限 2V），否则升压到 5V。",
+    "when": "单节锂电（3.0~4.2V）给 555 供电；2S 及以上（7.4V）不受此限。",
+    "why": "555 内部比较器与输出级需要足够 headroom；双极型的输出管在低压下无法正常饱和，阈值 1/3、2/3 Vcc 也随 Vcc 下移。",
+    "evidence": {
+      "source": "TI NE555 datasheet (SLFS022) / TI TLC555 datasheet",
+      "locator": "Recommended Operating Conditions: Supply voltage",
+      "confidence": "A"
+    },
+    "counter_example": "锂电 4.2V 直挂 NE555：刚充满能亮，用到 4.0V 亮度开始抖，4.5V 以下直接停 —— 用户以为电池坏了。",
+    "calc": null,
+    "tags": [
+      "555",
+      "锂电",
+      "供电电压",
+      "CMOS555",
+      "停振",
+      "原型"
+    ]
+  },
+  {
+    "id": "K-PROTO-002",
+    "domain": "prototype",
+    "title": "555 输出方波 ≠ 呼吸：要呼吸必须加波形整形或调制",
+    "claim": "555 无稳态输出是方波，串限流电阻只能得到「闪烁」。真正的呼吸（亮度连续渐变）需要：① 555 输出经 RC 积分成三角波再驱动 LED/三极管；② 双 555（低频调制高频占空比）；③ 555 + 运放做恒流源斜坡。调制频率需 >100Hz 才看不出闪烁，呼吸周期常取 2~4s。",
+    "when": "任何要求亮度渐变的场合；只要开关效果则不需要。",
+    "why": "人眼对 >100Hz 的明暗变化做时间平均（视觉暂留）；方波在低频时是硬切换，只有把占空比按慢速斜坡变化，平均亮度才连续。",
+    "evidence": {
+      "source": "TI NE555 datasheet (SLFS022) + 通用 LED 调光实践",
+      "locator": "Astable operation / PWM dimming",
+      "confidence": "B"
+    },
+    "counter_example": "555 直接驱动 LED、只调 R/C 让频率变慢：看到的是「慢慢闪」，不是呼吸。",
+    "calc": "ne555_astable",
+    "tags": [
+      "555",
+      "呼吸灯",
+      "PWM",
+      "RC积分",
+      "视觉暂留",
+      "原型"
+    ]
+  },
+  {
+    "id": "K-PROTO-003",
+    "domain": "prototype",
+    "title": "锂电过放保护是安全项，不是「如需」",
+    "claim": "锂电放到 2.4~3.0V 以下会永久损伤甚至鼓包。方案二选一：电池自带保护板，或板上加 DW01A + 8205A（双 N-MOS）一类保护 IC，过放阈值典型 2.4V、过流 3A 级。555 持续耗电的板子尤其必须有硬件切断。",
+    "when": "任何含锂电且负载会持续耗电的设计；只靠软件欠压检测不算（软件会跑飞）。",
+    "why": "过放时负极石墨结构塌陷，容量不可逆损失；继续充放有析锂与鼓包风险。",
+    "evidence": {
+      "source": "DW01A datasheet (Fortune Semiconductor) + 通用锂电安全实践",
+      "locator": "Overdischarge detection voltage 2.4V typ.",
+      "confidence": "B"
+    },
+    "counter_example": "只靠 MCU 读 ADC 判断欠压：MCU 死机或休眠漏电时，电池会被放到 2V 以下。",
+    "calc": null,
+    "tags": [
+      "锂电",
+      "过放",
+      "保护",
+      "DW01",
+      "安全",
+      "原型"
+    ]
+  },
+  {
+    "id": "K-PROTO-004",
+    "domain": "prototype",
+    "title": "续航估算口径：容量 ÷ 平均电流，别拿峰值算",
+    "claim": "续航(h) ≈ 电池容量(mAh) ÷ 平均电流(mA)。555 静态电流 3~6mA（双极型）常被忽略；LED 20mA 若占空比 50%，平均只有 10mA。500mAh 电池 + 555 5mA + LED 平均 10mA = 33h 量级。",
+    "when": "粗略估算；不含温升、老化、DC-DC 效率（要乘效率）。",
+    "why": "电池容量以 mAh 标称，本质是电荷量；平均电流才是耗电速率。占空比直接改变平均值。",
+    "evidence": {
+      "source": "通用电池应用口径 + TI NE555 静态电流参数",
+      "locator": "ICC supply current",
+      "confidence": "B"
+    },
+    "counter_example": "按 LED 峰值 20mA 算续航：算出来 25h，实际能跑 40h —— 因为忽略了占空比。",
+    "calc": "battery_runtime_h",
+    "tags": [
+      "续航",
+      "锂电",
+      "功耗预算",
+      "占空比",
+      "原型"
+    ]
+  },
+  {
+    "id": "K-ELEC-004",
+    "domain": "elec",
+    "title": "充电电流按容量 ≤1C，保守取 0.5C",
+    "claim": "锂电充电电流不宜超过 1C（C = 容量 mAh 数），保守取 0.5C。500mAh 电池 → 充电电流 ≤500mA，建议 250~300mA。TP4056 的 PROG 电阻按 I=1200/R 设定。",
+    "when": "常规锂离子/聚合物电池；磷酸铁锂与特殊电芯按 datasheet。",
+    "why": "超过 1C 会加剧析锂与发热；充电 IC 的线性压差损耗 = (Vin−Vbat)×I，1A 时 SOP-8 封装发热显著。",
+    "evidence": {
+      "source": "TP4056 datasheet + 通用锂电充电规范",
+      "locator": "PROG pin: Ibat = 1200V/Rprog",
+      "confidence": "A"
+    },
+    "counter_example": "500mAh 电池按 1A 充：0.5C 变 2C，电池发热、循环寿命腰斩。",
+    "calc": null,
+    "tags": [
+      "充电",
+      "1C",
+      "TP4056",
+      "PROG",
+      "锂电"
+    ]
   }
 ]
