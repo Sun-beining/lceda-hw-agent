@@ -108,10 +108,126 @@ def charge_mAh(current_ma: float, seconds: float) -> Dict[str, Any]:
 
 GOLDEN_RE = re.compile(r"#\s*GOLDEN\s*:\s*\[([^\]]*)\]\s*->\s*([-+]?[\d.]+)")
 
-CROSS_SYSTEM = """你只做一件事：**按给定公式算一个数**。
-不看代码、不看别人的结果，只按公式和你自己的物理知识算。
-只输出 JSON：{"value": 数值}
-不要解释，不要写代码，不要带单位。"""
+CROSS_SYSTEM = """你只做一件事：把一个新公式拆成「已有计算器」的组合。
+只输出 JSON，不要解释：
+{"steps":[{"calc":"计算器名","args":{"参数名":值或"$变量"},"save_as":"变量名"}],
+ "result":"用变量名和 + - * / 组成的表达式"}
+
+规则：
+· args 的值可以是数字，也可以是 "$变量名"（引用前面步骤的结果）
+· result 只能引用变量名和数字，**不许出现任何函数调用**
+· 拆不出来就输出 {"steps":[],"result":""} —— 这比硬凑更有价值
+· 你**不许自己算任何数**，只负责拆结构
+"""
+
+# 只允许这些节点出现在 result 表达式里（安全 + 防止偷偷调函数）
+_SAFE_BINOPS = None
+
+
+def _safe_eval(expr: str, env: Dict[str, float]) -> float:
+    """只允许 数字 / 变量 / + - * / ** 和括号。不许调函数、不许下标。"""
+    import ast
+    import operator as op
+    # 模型常把变量写成 $P，容错去掉（但**不许**借此引入别的语法）
+    src = re.sub(r"\$([A-Za-z_]\w*)", r"\1", (expr or "").strip())
+    tree = ast.parse(src, mode="eval")
+    allowed = {ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Name,
+               ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.USub, ast.UAdd,
+               ast.Load}
+    for node in ast.walk(tree):
+        if type(node) not in allowed:
+            raise ValueError("表达式里有不允许的语法：%s" % type(node).__name__)
+    ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul,
+           ast.Div: op.truediv, ast.Pow: op.pow,
+           ast.USub: op.neg, ast.UAdd: op.pos}
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant):
+            if not isinstance(n.value, (int, float)):
+                raise ValueError("只允许数字常量")
+            return float(n.value)
+        if isinstance(n, ast.Name):
+            if n.id not in env:
+                raise ValueError("引用了没算出来的变量：%s" % n.id)
+            return float(env[n.id])
+        if isinstance(n, ast.UnaryOp):
+            return ops[type(n.op)](ev(n.operand))
+        if isinstance(n, ast.BinOp):
+            return ops[type(n.op)](ev(n.left), ev(n.right))
+        raise ValueError("不支持的节点")
+
+    return ev(tree)
+
+
+def run_recipe(recipe: Dict[str, Any], param_names: List[str],
+               args: List[float]) -> Dict[str, Any]:
+    """按配方调**已有计算器**算出结果。全程确定性，零 LLM 参与。"""
+    env: Dict[str, float] = {}
+    for n, v in zip(param_names, args):
+        env[n] = float(v)
+    trace = []
+    for st in (recipe.get("steps") or []):
+        cname = st.get("calc")
+        fn = calc.ALL.get(cname)
+        if not fn:
+            return {"ok": False, "error": "配方用了不存在的计算器：%s" % cname,
+                    "trace": trace}
+        raw = st.get("args") or {}
+        kw = {}
+        for k, v in raw.items():
+            if isinstance(v, str) and v.startswith("$"):
+                var = v[1:]
+                if var not in env:
+                    return {"ok": False, "error": "配方引用了没算出的变量：%s" % var,
+                            "trace": trace}
+                kw[k] = env[var]
+            else:
+                try:
+                    kw[k] = float(v)
+                except Exception:                     # noqa: BLE001
+                    return {"ok": False, "error": "配方参数不是数：%s=%r" % (k, v),
+                            "trace": trace}
+        try:
+            r = fn(**kw)
+        except Exception as e:                        # noqa: BLE001
+            return {"ok": False, "error": "配方第 %d 步失败（%s）：%s"
+                    % (len(trace) + 1, cname, e), "trace": trace}
+        key = st.get("save_as") or ("v%d" % len(trace))
+        env[key] = float(r["value"])
+        trace.append({"calc": cname, "args": kw, "save_as": key, "value": r["value"]})
+    try:
+        val = _safe_eval(recipe.get("result") or "", env)
+    except Exception as e:                            # noqa: BLE001
+        return {"ok": False, "error": "配方结果表达式算不出：%s" % e, "trace": trace}
+    return {"ok": True, "value": val, "trace": trace}
+
+
+def make_recipe(gap: Dict[str, str], cross_call) -> Dict[str, Any]:
+    """让模型只做"拆结构"，数值交给已有计算器。"""
+    cat = "、".join(sorted(calc.ALL)[:40])
+    user = ("新计算器：%s\n公式：%s\n参数：%s\n\n已有计算器（只能从这些里挑）：\n%s\n\n"
+            "请把新公式拆成它们的组合。" % (gap.get("name"), gap.get("formula"),
+                                     gap.get("params"), cat))
+    text, model, err = cross_call(CROSS_SYSTEM, user)
+    if err:
+        return {"ok": False, "error": err}
+    import json as _j
+    t = (text or "").strip()
+    if "```" in t:
+        t = re.sub(r"^.*?```(?:json)?", "", t, flags=re.S).split("```")[0]
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        return {"ok": False, "error": "配方不是 JSON", "raw": (text or "")[:200]}
+    try:
+        recipe = _j.loads(t[i:j + 1])
+    except Exception as e:                            # noqa: BLE001
+        return {"ok": False, "error": "配方 JSON 解析失败：%s" % e, "raw": t[:200]}
+    if not (recipe.get("steps") and recipe.get("result")):
+        return {"ok": False, "error": "拆不出配方（模型认为无法由已有计算器组合）",
+                "recipe": recipe}
+    return {"ok": True, "recipe": recipe, "model": model}
 
 
 def parse_golden(code: str) -> List[Dict[str, Any]]:
@@ -148,36 +264,44 @@ def draft(gap: Dict[str, str], llm_call, cross_call=None) -> Dict[str, Any]:
     code = _strip_golden(raw)
     v = validate(gap.get("name") or "", code, model=model, cases=cases)
 
-    # ★ 第二把尺子：另一个模型只看公式独立算，两边对不上就**报冲突，不自动判谁对**。
-    #   为什么必须这样：模型写的 GOLDEN 和模型写的代码可能**一起错**
-    #   （同一个错误理解 → 代码和期望值自洽 → 单靠自检永远发现不了）。
-    #   但反过来也成立 —— **复核模型自己也会算错**（实测 GLM 把 25+0.85×50 算成 50）。
-    #   所以这里只负责"发现分歧并把算式摊开"，判定交给人。
+    # ★★ 第二把尺子：**不用 LLM 算任何数**。
+    #   老做法是"让另一个模型按公式算一遍"—— 那是心算，两个模型心算不一样纯属正常，
+    #   结果既不能证明实现对、也不能证明实现错（实测 GLM 把 25+0.85×50 算成 50）。
+    #   新做法：模型只负责**把新公式拆成已有计算器的组合**，数值由已有计算器确定性算出。
+    #   —— 这才是真的第二把尺子：两把都是"算出来的"，不是"想出来的"。
     if v.get("ok") and cases and cross_call:
         _g = cases[0]
-        cu = ("公式：%s\n参数：%s\n输入：%s\n"
-              "请按这个公式算出结果。" % (gap.get("formula"), gap.get("params"),
-                                    json.dumps(_g["args"])))
-        ct, cmodel, cerr = cross_call(CROSS_SYSTEM, cu)
-        cross_val = None
-        if not cerr:
-            m = re.search(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", ct or "")
-            if m:
-                cross_val = float(m.group(0))
-        agree = (cross_val is not None
-                 and abs(cross_val - _g["expect"]) <= max(abs(_g["expect"]) * 0.05, 1e-6))
-        v["cross"] = {"model": cmodel, "value": cross_val, "self": _g["expect"],
-                      "args": _g["args"], "formula": gap.get("formula"),
-                      "agree": agree}
-        if not agree:
-            v["ok"] = False
-            v["conflict"] = True
-            v["error"] = ("两把尺子对不上，**需要你判**：\n"
-                          "   公式：%s\n   输入：%s\n"
-                          "   实现算出：%s\n   独立复算：%s（%s）\n"
-                          "   自己代一遍公式就知道谁对；判实现对就手动装（install 不复核这一项）。"
-                          % (gap.get("formula"), json.dumps(_g["args"]),
-                             _g["expect"], cross_val, cmodel))
+        mk = make_recipe(gap, cross_call)
+        if not mk.get("ok"):
+            v["cross"] = {"verified_by": "none", "why": mk.get("error"),
+                          "note": "没有独立参照 —— 只能证明形状对，公式对不对要人判"}
+        else:
+            param_names = v.get("params") or []
+            rr = run_recipe(mk["recipe"], param_names, _g["args"])
+            if not rr.get("ok"):
+                v["cross"] = {"verified_by": "recipe", "ok": False,
+                              "why": rr.get("error"), "trace": rr.get("trace")}
+                v["ok"] = False
+                v["error"] = "配方执行失败：%s" % rr.get("error")
+            else:
+                agree = abs(rr["value"] - _g["expect"]) <= max(
+                    abs(_g["expect"]) * 0.02, 1e-6)
+                v["cross"] = {"verified_by": "recipe", "value": rr["value"],
+                              "self": _g["expect"], "args": _g["args"],
+                              "formula": gap.get("formula"), "agree": agree,
+                              "trace": rr["trace"], "model": mk.get("model")}
+                if not agree:
+                    v["ok"] = False
+                    v["conflict"] = True
+                    v["error"] = (
+                        "两把尺子对不上，**两边都是算出来的，所以必有一边是错的**：\n"
+                        "   实现算出：%s\n   配方算出：%s\n   配方：%s\n"
+                        "   输入：%s\n   这已经能定位了：看配方的 trace，"
+                        "哪一步与实现不一致，错就在那一步。"
+                        % (_g["expect"], rr["value"],
+                           " → ".join("%s=%s" % (t["calc"], t["value"])
+                                      for t in rr["trace"]),
+                           json.dumps(_g["args"])))
     if not cases:
         v["warning"] = ("没有 GOLDEN 行 —— 只能证明形状对，不能证明公式对。"
                         "**不建议入库**，请让模型补一行 `# GOLDEN: [参数] -> 期望值`。")
@@ -252,6 +376,8 @@ def validate(name: str, code: str, model: str = "",
     return {"ok": all(x["ok"] for x in results) if results else True,
             "code": code, "sample": r, "model": model,
             "cases": results,
+            # ★ 参数名从**刚 exec 出来的函数**取，不能去 calc.ALL 查 —— 它还没入库
+            "params": [p.name for p in inspect.signature(fn).parameters.values()],
             "warning": "" if results else "没有黄金值用例 —— 只能证明形状对，不能证明公式对"}
 
 

@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -301,24 +303,24 @@ print("=" * 66)
 
 # 阳：正常调用必须算出真值，且标签被规范化
 _txt = "线宽取 [CALC:trace_width_ipc2221(current_a=1.0, delta_t_c=10)] 即可。"
-_out, _rows, _bad = sv.calc_fill(_txt)
+_out, _rows, _bad, _mism = sv.calc_fill(_txt)
 ok("计算器被执行（有结果）", len(_rows) == 1 and not _bad, str(_bad)[:100])
 ok("结果被回填进正文", "mm" in _out and "[CALC:trace_width_ipc2221]" in _out, _out[:120])
 ok("回填的值就是函数值（不是模型猜的）",
    str(_rows[0]["value"]) in _out if _rows else False, _out[:120])
 
 # 阴：中文参数名 → 必须报错，不许静默塞进第一个参数
-_out2, _rows2, _bad2 = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(瞎写=1.0)]")
+_out2, _rows2, _bad2, _m2 = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(瞎写=1.0)]")
 ok("中文参数名 → 报错而不是静默通过", len(_bad2) == 1 and not _rows2, str(_bad2)[:120])
 
 # 阳：模型写别名/顺序对但名字不对 → 位置回填，必须算出来
-_out2b, _rows2b, _bad2b = sv.calc_fill(
+_out2b, _rows2b, _bad2b, _m2b = sv.calc_fill(
     "日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
 ok("别名/错名 → 位置回填后算出 500 mAh/天",
    len(_rows2b) == 1 and "500" in _out2b and not _bad2b, _out2b[:100] + str(_bad2b)[:80])
 
 # 阴：不存在的计算器 → 必须报错
-_out3, _rows3, _bad3 = sv.calc_fill("[CALC:no_such_calc(x=1)]")
+_out3, _rows3, _bad3, _m3 = sv.calc_fill("[CALC:no_such_calc(x=1)]")
 ok("不存在的计算器 → 报错", len(_bad3) == 1 and not _rows3, str(_bad3)[:120])
 
 # 心算必须被单独抓出来，且不污染"文献引用率"
@@ -335,7 +337,7 @@ _c2 = sv.cite.check("线宽 0.51 mm [CALC:trace_width_ipc2221]\n", min_ratio=0.8
 ok("全走计算器 → calc_ok=True", _c2.detail().get("calc_ok") is True)
 
 # ★ 缺计算器不许留在正文里冒充引用
-_out4, _rows4, _bad4 = sv.calc_fill("每晚耗电 [CALC:no_such_calc_xyz(n=10, y=3)]")
+_out4, _rows4, _bad4, _m4 = sv.calc_fill("每晚耗电 [CALC:no_such_calc_xyz(n=10, y=3)]")
 ok("缺计算器 → 正文里换成显眼标记", "计算器缺失:no_such_calc_xyz" in _out4, _out4[:100])
 ok("缺计算器 → 原始 [CALC:...] 不残留", "[CALC:no_such_calc_xyz(" not in _out4)
 
@@ -379,7 +381,7 @@ except Exception as e:                                    # noqa: BLE001
     ok("system prompt 能正常构造", False, str(e)[:80])
 
 # ★ 回归：带大写字母的计算器名必须能被识别（2026-12-08 真踩：[a-z0-9_] 吃掉 mAh）
-_out5, _rows5, _bad5 = sv.calc_fill("日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
+_out5, _rows5, _bad5, _m5 = sv.calc_fill("日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
 ok("大写字母的计算器名（solar_daily_mAh）能被识别",
    len(_rows5) == 1 and "500" in _out5, _out5[:100])
 ok("大写名调用后不残留", "[CALC:solar_daily_mAh(" not in _out5)
@@ -454,21 +456,57 @@ ok("解析 # GOLDEN 行",
 ok("剥离 GOLDEN 行后代码干净",
    _ts.parse_golden(_ts._strip_golden("def f():pass\n# GOLDEN: [1] -> 2")) == [])
 
-# ★ 交叉对账：两把尺子不一致时报冲突（不自动判谁对 —— 复核模型自己也会算错）
+# ★ 交叉对账：现在**不让 LLM 算数**，只让它把新公式拆成已有计算器的组合
 _gap = {"name": "rms_voltage", "formula": "Vrms = Vpk / sqrt(2)", "params": "v_pk", "why": ""}
 _code_g = _good + "\n# GOLDEN: [10] -> 7.0711\n"
+# 配方用现成的 power_w 演示：Vrms 没法由现有计算器拼出 → 返回空配方，必须老实报"没有独立参照"
+_empty_recipe = '{"steps":[],"result":""}'
 _dr = _ts.draft(_gap, lambda s, u: (_code_g, "m1", ""),
-                cross_call=lambda s, u: ('{"value": 7.07}', "m2", ""))
-ok("两把尺子一致 → 通过", _dr["ok"] is True and _dr["cross"]["agree"] is True, str(_dr)[:120])
-_dr2 = _ts.draft(_gap, lambda s, u: (_code_g, "m1", ""),
-                 cross_call=lambda s, u: ('{"value": 99}', "m2", ""))
-ok("两把尺子不一致 → 报冲突且不通过", _dr2["ok"] is False and _dr2.get("conflict") is True)
-ok("冲突时把算式摊开给人判",
-   "公式" in (_dr2.get("error") or "") and "67" not in (_dr2.get("error") or ""))
-_dr3 = _ts.draft(_gap, lambda s, u: (_good, "m1", ""),
-                 cross_call=lambda s, u: ('{"value": 7.07}', "m2", ""))
+                cross_call=lambda s, u: (_empty_recipe, "m2", ""))
+ok("拆不出配方 → 老实报'没有独立参照'",
+   _dr["cross"]["verified_by"] == "none", str(_dr.get("cross"))[:120])
+
+# 阳：配方能由现有计算器拼出来 → 确定性复算，与实现一致
+_gap2 = {"name": "ldo_tj", "formula": "Tj = Ta + P*theta_ja, P=(Vin-Vout)*Iout",
+         "params": "vin,vout,iout,theta,ta", "why": ""}
+_code2 = ('def ldo_tj(vin_v: float, vout_v: float, iout_ma: float, theta_ja_c_per_w: float,'
+          ' ta_c: float = 25.0) -> Dict[str, Any]:\n'
+          '    p = (vin_v - vout_v) * (iout_ma / 1000.0)\n'
+          '    return {"value": round(ta_c + p * theta_ja_c_per_w, 4), "unit": "degC",\n'
+          '            "formula": "Tj = Ta + P*theta_ja", "inputs": {},\n'
+          '            "assumptions": ["稳态", "theta_ja 为常数"], "source": "JESD51"}\n'
+          '# GOLDEN: [5, 3.3, 500, 50, 25] -> 67.5\n')
+_recipe = ('{"steps":[{"calc":"power_w","args":{"v_volt":1.7,"i_ma":500},"save_as":"P"},'
+           '{"calc":"temperature_rise_c","args":{"power_w":"$P","theta_ja_c_per_w":50},'
+           '"save_as":"dT"}],"result":"25 + dT"}')
+_dr2 = _ts.draft(_gap2, lambda s, u: (_code2, "m1", ""),
+                 cross_call=lambda s, u: (_recipe, "m2", ""))
+ok("配方能拼出 → 两把尺子一致（都算出 67.5）",
+   _dr2["ok"] is True and _dr2["cross"]["agree"] is True,
+   json.dumps(_dr2.get("cross"), ensure_ascii=False)[:160])
+ok("配方 trace 可下钻（每步都记了值）",
+   len(_dr2["cross"]["trace"]) == 2 and _dr2["cross"]["trace"][1]["value"] == 42.5,
+   str(_dr2["cross"].get("trace"))[:120])
+
+# 阴：配方算出的数与实现不符 → 冲突，且错误信息能定位到步
+_recipe_bad = _recipe.replace('"result":"25 + dT"', '"result":"25 + dT*2"')
+_dr3 = _ts.draft(_gap2, lambda s, u: (_code2, "m1", ""),
+                 cross_call=lambda s, u: (_recipe_bad, "m2", ""))
+ok("配方与实现不符 → 报冲突", _dr3["ok"] is False and _dr3.get("conflict") is True)
+ok("冲突信息摊开配方 trace 便于定位",
+   "配方算出" in (_dr3.get("error") or ""), (_dr3.get("error") or "")[:80])
+
+# 阴：配方里用了不存在的计算器 → 拒绝
+_recipe_evil = ('{"steps":[{"calc":"no_such","args":{"x":1},"save_as":"a"}],'
+                '"result":"a"}')
+_dr4 = _ts.draft(_gap2, lambda s, u: (_code2, "m1", ""),
+                 cross_call=lambda s, u: (_recipe_evil, "m2", ""))
+ok("配方用不存在的计算器 → 拒绝", _dr4["ok"] is False, (_dr4.get("error") or "")[:80])
+
+_dr5 = _ts.draft(_gap, lambda s, u: (_good, "m1", ""),
+                 cross_call=lambda s, u: (_empty_recipe, "m2", ""))
 ok("没有 GOLDEN 行 → 明确警告'不能证明公式对'",
-   "不能证明公式对" in (_dr3.get("warning") or ""), _dr3.get("warning", "")[:80])
+   "不能证明公式对" in (_dr5.get("warning") or ""), _dr5.get("warning", "")[:80])
 
 print()
 print("=" * 66)
@@ -488,6 +526,93 @@ _m = sv.watch_metrics(20)
 ok("一次通过率 = 2/3", abs((_m.get("first_pass_rate") or 0) - 0.667) < 0.01,
    str(_m.get("first_pass_rate")))
 ok("统计审查次数", _m.get("n_audit") == 3, _m.get("n_audit"))
+
+print()
+print("=" * 66)
+print("  [14] 引用口径：别再把自己的目录当断言（引用率 0.13 的真凶）")
+print("=" * 66)
+_j = sv.cite
+
+# 结构行不是断言
+ok("Markdown 标题不算断言", _j._is_technical("## 0. 结论") is False)
+ok("带数字的标题也不算", _j._is_technical("## 1. LDO 在 300mA 下的功耗") is False)
+ok("目录项不算断言", _j._is_technical("1. Type-C 的 CC 下拉 → 决定能不能上电") is False)
+ok("但目录项里有算式 → 算断言",
+   _j._is_technical("1. 压差 = 5.0 - 3.3 = 1.7 V") is True)
+ok("表格分隔行不算", _j._is_technical("|---|---|") is False)
+ok("表格数据行不算（汇总，不是断言）",
+   _j._is_technical("| U1 | LDO | SOT-223 | §1 |") is False)
+ok("冒号结尾的引导句不算", _j._is_technical("300mA 走 0.5mm 宽、1oz、长度 20mm：") is False)
+ok("全括号附注不算", _j._is_technical("（若结果 > 50mV，加宽或缩短走线）") is False)
+ok("真断言仍然是断言",
+   _j._is_technical("LDO 在 300mA 下功耗 0.51W，SOT-23-5 结温到 150℃") is True)
+
+# U+2212 减号必须认成算式（模型写的是数学减号，不是 ASCII 连字符）
+_c = _j.check("压差 = 5.0 − 3.3 = 1.7 V\n", min_ratio=0.85)
+ok("U+2212 减号 → 认成算式行", len(_c.calc_lines) == 1, str(_c.calc_lines)[:80])
+
+# 行内来源算有出处（模型写在散文里，没打标签）
+_c2 = _j.check("θja 典型 60~250 ℃/W，见 TI《LDO Basics》\n", min_ratio=0.85)
+ok("行内写了书名/厂商 → 算有出处", _c2.ratio >= 0.85 and len(_c2.inline_sourced) == 1,
+   "ratio=%.2f inline=%d" % (_c2.ratio, len(_c2.inline_sourced)))
+
+# [我定] 决策行：可追溯的判断，不要求标准号
+_c3 = _j.check("结论 [我定]：选 SOT-223，θja ≤ 60 ℃/W\n", min_ratio=0.85)
+ok("[我定] 决策行 → 算可追溯", _c3.ratio >= 0.85 and len(_c3.decisions) == 1,
+   "ratio=%.2f dec=%d" % (_c3.ratio, len(_c3.decisions)))
+
+# 附录 JSON 整块跳过
+_c4 = _j.check('```json\n{"layers": "2 层", "current": "300mA"}\n```\n', min_ratio=0.85)
+ok("代码块整块跳过（附录不是断言）", len(_c4.unsourced_lines) == 0, str(_c4.unsourced_lines))
+
+# 检查清单不算断言
+_c5 = _j.check("- [ ] LDO θja ≤ 60℃/W\n- [x] nRF 每个 VDD 有 100nF\n", min_ratio=0.85)
+ok("验收清单不算断言", len(_c5.unsourced_lines) == 0, str(_c5.unsourced_lines))
+
+print()
+print("=" * 66)
+print("  [15] 模型写的数 ≠ 计算器算的数 → 以计算器为准并记录")
+print("=" * 66)
+_o, _r, _b, _mm = sv.calc_fill(
+    "结温 152.5 degC [CALC:temperature_rise_c(power_w=0.51, theta_ja_c_per_w=250)]")
+ok("数值不符 → 用计算器的数覆盖", "127.5" in _o and "152.5" not in _o, _o[:90])
+ok("数值不符 → 记进 mismatch", len(_mm) == 1 and _mm[0]["模型写的"].startswith("152.5"),
+   str(_mm)[:120])
+_o2, _r2, _b2, _mm2 = sv.calc_fill(
+    "功耗 **0.51 W** [CALC:power_w(v_volt=1.7, i_ma=300)]")
+ok("数值一致 → 不重复输出", _o2.count("0.51") == 1, _o2[:90])
+ok("数值一致 → 不算 mismatch", len(_mm2) == 0, str(_mm2)[:80])
+ok("加粗标记不被破坏", _o2.count("**") % 2 == 0, _o2[:90])
+
+# ★ 模型爱写空格分隔的参数，不能强迫它背我的括号格式
+_o3, _r3, _b3, _m3 = sv.calc_fill("温升 [CALC:temperature_rise_c P=0.51 theta_ja=60]")
+ok("空格分隔参数也能执行", len(_r3) == 1 and "30.6" in _o3, _o3[:90])
+_o4, _r4, _b4, _m4 = sv.calc_fill("温升 [CALC:temperature_rise_c(P=0.51, theta_ja=60)]")
+ok("括号逗号格式也能执行", len(_r4) == 1 and "30.6" in _o4, _o4[:90])
+# 裸标签是"已回填的成品"，不许再执行一遍（会因缺参报错把好文档弄脏）
+_o5, _r5, _b5, _m5 = sv.calc_fill("功耗 [CALC:power_w]")
+ok("裸标签 → 原样保留、不报错", _o5 == "功耗 [CALC:power_w]" and not _b5, _o5)
+
+print()
+print("=" * 66)
+print("  [16] 补标签只追加、不改正文（不让模型重写全文）")
+print("=" * 66)
+_md0 = ("LDO 功耗 0.51W，SOT-23-5 结温到 150℃\n"
+        "θja 典型 60~250 ℃/W\n"
+        "# 标题不该被动\n")
+_fx, _na, _mi = sv.apply_tags(_md0, [
+    {"line": "LDO 功耗 0.51W", "tag": "[EXT:TI《LDO Basics》]"},
+    {"line": "θja 典型", "tag": "[EXT:datasheet]"},
+    {"line": "这一行不存在", "tag": "[EXT:x]"},
+])
+ok("按行匹配追加标签", _na == 2, _na)
+ok("匹配不上的进 missed（不静默吞掉）", _mi == ["这一行不存在"], str(_mi))
+ok("正文一字未改，只多了标签",
+   "\n".join(re.sub(r"\s+$", "", l).replace("[EXT:TI《LDO Basics》]", "").replace(
+       "[EXT:datasheet]", "").rstrip() for l in _fx.splitlines()).strip()
+   == _md0.strip(), _fx[:120])
+ok("标签只在行尾（不插进句子中间）",
+   "150℃ [EXT:TI《LDO Basics》]" in _fx, _fx[:120])
 
 print()
 print("=" * 66)

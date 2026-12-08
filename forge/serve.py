@@ -1059,7 +1059,7 @@ def calc_fill(md: str) -> tuple:
 
     返回 (新文本, 成功明细, 失败明细)。
     """
-    rows, bad = [], []
+    rows, bad, mismatches = [], [], []
     def _coerce(param, raw: str):
         v = raw.strip().strip('"\'')
         ann = str(param.annotation)
@@ -1088,8 +1088,24 @@ def calc_fill(md: str) -> tuple:
                 return alias
         return None
 
+    def _split_args(argstr: str) -> List[str]:
+        """拆参数。既认 `a=1, b=2`，也认模型爱写的 `a=1 b=2`（空格分隔）。"""
+        s = (argstr or "").strip().strip("()").strip()
+        if not s:
+            return []
+        parts = [p.strip() for p in re.split(r"[,;]", s) if p.strip()]
+        if len(parts) == 1 and parts.count("=") or (len(parts) == 1 and s.count("=") > 1):
+            parts = [p.strip() for p in re.split(r"\s+(?=[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]*\s*=)", s)
+                     if p.strip()]
+        return parts
+
     def repl(m):
-        name, argstr = m.group(1), m.group(2)
+        name, argstr = m.group(1), (m.group(2) or "")
+        if not argstr.strip():
+            # 裸标签 [CALC:name] = 已经回填过的成品（或模型没给参数）。
+            # 这里**不动它**：执行一次会因缺参报错，反而把好文档弄脏。
+            # 到底"有没有真执行"由 cite.check(executed=...) 判，不归这里管。
+            return m.group(0)
         fn = calc.ALL.get(name)
         if not fn:
             bad.append({"calc": name, "why": "没有这支计算器", "args": argstr[:120]})
@@ -1099,7 +1115,7 @@ def calc_fill(md: str) -> tuple:
         params = list(sig.parameters.values())
         kw: Dict[str, Any] = {}
         pending = []                                  # 名字对不上的，先攒着
-        for pair in argstr.split(","):
+        for pair in _split_args(argstr):
             if "=" not in pair:
                 continue
             k, v = pair.split("=", 1)
@@ -1142,10 +1158,81 @@ def calc_fill(md: str) -> tuple:
         rows.append({"calc": name, "inputs": kw, "value": val, "unit": unit,
                      "formula": r.get("formula")})
         txt = ("%s %s" % (val, unit)).strip()
-        return "%s [CALC:%s]" % (txt, name)
+        return "%s\x00[CALC:%s]" % (txt, name)     # \x00 标记"这段是数值"
 
-    out = CALC_CALL_RE.sub(repl, md or "")
-    return out, rows, bad
+    # ★ 回填时**别把模型自己写的数字留下**：模型常写 `**0.51 W** [CALC:power_w(...)]`，
+    #   直接替换会变成 `**0.51 W** 0.51 W [CALC:power_w]` —— 数字重复，看着像坏了。
+    # ★★ 更要紧的是：如果模型写的数和计算器算的**不一致**，那是**真错**。
+    #   以前的做法是"追加"，于是文档里同时出现两个数，读者不知道信哪个。
+    #   现在：以计算器为准覆盖，并把差异记进 mismatches（这是最值钱的一类缺陷）。
+    src = md or ""
+    parts: List[str] = []
+    last = 0
+    # 数字 + 单位 + 尾部（可能跟 ** 或空格）分开捕获，**原位替换**才不破坏加粗
+    NUM_TAIL = re.compile(r"([-+]?\d+(?:\.\d+)?\s*[A-Za-zµμΩ℃%°]*)(\s*\*{0,2}\s*)$")
+    for m in CALC_CALL_RE.finditer(src):
+        before = src[last:m.start()]
+        seg = repl(m)
+        val_txt, _, tag = seg.partition("\x00")
+        if tag:                                        # 真算出了数
+            mt = NUM_TAIL.search(before)
+            if mt:
+                model_num = mt.group(1).strip()
+                if model_num.replace(" ", "") != val_txt.replace(" ", ""):
+                    mismatches.append({
+                        "calc": m.group(1), "模型写的": model_num,
+                        "计算器算的": val_txt, "args": m.group(2)[:100]})
+                # 原位换掉那个数，保留前后的 ** 和空格
+                before = before[:mt.start()] + val_txt + mt.group(2)
+                seg = tag
+            else:
+                seg = ("%s %s" % (val_txt, tag)) if val_txt else tag
+        parts.append(before)
+        parts.append(seg)
+        last = m.end()
+    parts.append(src[last:])
+    out = "".join(parts)
+    return out, rows, bad, mismatches
+
+
+TAGFIX_SYSTEM = """你只做一件事：给缺来源的技术断言**配标签**。
+只输出 JSON，不要解释、不要重写文档：
+{"fixes":[{"line":"该行原文开头 20 字","tag":"[EXT:出处]"}]}
+
+标签只有四种，选最贴切的一种：
+· [K-xxx]        —— 命中了知识库条目（用下面给出的 id）
+· [CALC:name]    —— 该行是算式，应由计算器算（用下面给出的计算器名，**必须带参数**）
+· [EXT:标准号/书名/datasheet/网址] —— 有真实外部依据
+· [EXT:经验，无标准依据]            —— **确实没有出处就老实这么写**
+
+规则：
+1. **不许编造**标准号、书名、页码。编了会被另一个模型复核出来。
+2. 判断类结论（"我建议选 X"）标 [我定]，不需要文献。
+3. line 必须是原文里真实存在的一小段，否则匹配不上、这条就白费了。
+"""
+
+
+def apply_tags(md: str, fixes: List[Dict]) -> tuple:
+    """把模型给的标签**原位追加**到对应行尾。
+
+    ★ 为什么不让它重写全文：重写会顺手改掉数字和结论（实测过），
+      而"只追加标签"是可验证的 —— 改完逐行比对，除标签外一字未动。
+    """
+    lines = (md or "").splitlines()
+    applied, missed = 0, []
+    for f in fixes or []:
+        key = (f.get("line") or "").strip()[:20]
+        tag = (f.get("tag") or "").strip()
+        if not key or not tag.startswith("[") or len(tag) > 90:
+            continue
+        for i, l in enumerate(lines):
+            if key in l and not cite.TAG_RE.search(l):
+                lines[i] = l.rstrip() + " " + tag
+                applied += 1
+                break
+        else:
+            missed.append(key)
+    return "\n".join(lines), applied, missed
 
 
 def _calc_catalog() -> List[str]:
@@ -1274,15 +1361,27 @@ def pending_items(md: str) -> List[str]:
       阈值定 8 会把它整条滤掉。这是"按英文长度直觉设阈值"的典型错误。
     ★ 否定式不算：模型写「不是"待确认"，是设计决策」时不该被**缺信息**规则抓，
       但如果它后面摆了方案让人选，那就是 CHOICE 类 —— 仍然要问。
+    ★ 代码块整块跳过：附录 JSON 里的 `"open_questions"` 是给机器的，
+      不扫（否则同一条会报两遍，一遍在正文一遍在 JSON 字符串里）。
     """
     NEG = ("不是", "并非", "而非", "不等于", "不算", "无需", "不用", "不需要")
+    NEG_AFTER = ("不是设计缺口", "不是缺口", "不算缺口", "这是选型动作", "不是待确认",
+                 "不是待定", "无需你", "不需要你", "不用你")
     out: List[str] = []
+    in_fence = False
     for l in (md or "").splitlines():
+        if l.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         s = l.strip().lstrip("-*#> ").strip()
         s = re.sub(r"\*\*|`|^\|+|\|+$", "", s).strip()
         if len(s) < 5:
             continue
         if s.endswith(("？", "?")):
+            continue
+        if any(n in s for n in NEG_AFTER):      # 整句在否认"有缺口"
             continue
         if CHOICE_RE.search(s):                # 摆了方案让人选 —— 无论措辞如何都算没定
             out.append(s[:180])
@@ -1417,7 +1516,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     # ★★ 计算器真执行：把 [CALC:name(参数=值)] 跑成真数字，再回填进文档。
     #   这是"数字必须由计算器算出"从口号变成可验证事实的唯一办法。
     t = time.time()
-    md, calc_rows, calc_bad = calc_fill(md)
+    md, calc_rows, calc_bad, calc_mism = calc_fill(md)
     stages.append(_stage("计算器执行" if calc_rows else "计算器（本次未调用）", t,
                          n=len(calc_rows), failed=len(calc_bad),
                          detail=[{"calc": r["calc"], "value": "%s %s" % (r["value"], r["unit"])}
@@ -1427,22 +1526,34 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     _executed = {r["calc"] for r in calc_rows}
     c = cite.check(md, min_ratio=0.85, executed=_executed)
     if not c.ok or not c.detail().get("calc_ok", True):
-        # 一次修补机会：只补引用 / 把心算改写成计算器调用，不改技术内容
-        fix = ("下面这份文档有 %d 行技术断言没有来源标签，有 %d 行是自己心算的算式，"
-               "还有 %d 处挂了 [CALC:xxx] 名头但**后端根本没执行**（这种最危险，看着合规其实没算）。\n"
-               "请**只做三件事**：① 给断言补 [K-xxx]/[EXT:...] 标签；"
-               "② 把形如 `a × b = c` 的心算改写成 `[CALC:计算器名(参数=值)]` 调用（带参数！），"
-               "让后端去算；③ 删掉没有参数、没被执行的计算器标签。"
-               "不要改动任何技术结论，原样返回全文：\n\n%s"
-               % (len(c.unsourced_lines), len(c.mental_math), len(c.unexecuted), md))
-        md2, _, err2 = _llm("你只做一件事：给技术断言补来源标签、把心算改写成带参数的计算器调用。"
-                            "只输出修改后的全文。", fix, timeout=300, max_tokens=8192)
-        if not err2:
-            md2, rows2, bad2 = calc_fill(md2)
+        # ★ 2026-12-08 改：不再让模型"重写全文补标签"（它会顺手改数字和结论）。
+        #   现在只让它做**分类**：哪一行配哪个标签，后端原位追加，正文一字不动。
+        _un = "\n".join("- " + x.strip()[:110] for x in c.unsourced_lines[:15]) or "（无）"
+        _kb_ids = "、".join(e["id"] for e in entries[:8]) or "（本次无命中）"
+        _calc_ids = "、".join(sorted(calc.ALL)[:20])
+        fix = ("这份文档有 %d 处技术断言没有来源，另有 %d 行是心算算式，"
+               "%d 处挂了计算器名头但没执行。\n\n"
+               "**只给下面这些行配标签**（不要重写文档）：\n%s\n\n"
+               "可用知识库 id：%s\n可用计算器：%s\n\n"
+               "心算算式（改写成带参数的调用）：\n%s\n"
+               % (len(c.unsourced_lines), len(c.mental_math), len(c.unexecuted), _un,
+                  _kb_ids, _calc_ids,
+                  "\n".join("- " + x.strip()[:110] for x in c.mental_math[:8]) or "（无）"))
+        _fix_out, _fmodel, _ferr = _llm(TAGFIX_SYSTEM, fix, timeout=240, max_tokens=2048)
+        if not _ferr:
+            _fd = _parse_json_loose(_fix_out) or {}
+            md2, _n_applied, _missed = apply_tags(md, _fd.get("fixes") or [])
+            # 心算行：模型说要用某计算器，就在行尾补 [CALC:name]（参数由它给）
+            md2, rows2, bad2, mism2 = calc_fill(md2)
             calc_rows += rows2
-            calc_bad += bad2          # ★ 别把"缺计算器"的信号丢掉 —— 那是优化模型最该看的
+            calc_bad += bad2
+            calc_mism += mism2
             c2 = cite.check(md2, min_ratio=0.85, executed={r["calc"] for r in calc_rows})
-            if c2.ratio > c.ratio or c2.calc_ratio > c.calc_ratio or len(c2.unexecuted) < len(c.unexecuted):
+            stages.append(_stage("补标签（只追加，不改正文）", t,
+                                 applied=_n_applied, missed=len(_missed),
+                                 ratio_before=round(c.ratio, 2),
+                                 ratio_after=round(c2.ratio, 2)))
+            if c2.ratio >= c.ratio:
                 md, c = md2, c2
     # ★ 模型想用但没有的计算器 = 工具缺口，按分工交给优化模型去造（不是卡住交付）
     if calc_bad:
@@ -1525,7 +1636,8 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
             cite_ok=c.ok, model=used)
     return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
-            "calc": {"executed": calc_rows, "failed": calc_bad},
+            "calc": {"executed": calc_rows, "failed": calc_bad,
+                     "mismatch": calc_mism},
             "pending": pend, "is_draft": bool(pend),
             "web": [{"title": w["title"], "url": w["url"]} for w in ((web or {}).get("results") or [])][:5],
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}

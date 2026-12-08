@@ -949,6 +949,10 @@ function stagesHtml(d) {
   const nUnexec = (c.unexecuted || []).length;
   const unexecBadge = nUnexec
     ? `<span class="no">${nUnexec} 处挂了计算器名头但未执行</span>` : "";
+  // ★ 最值钱的一类缺陷：模型自己写的数和计算器算的对不上
+  const mism = (calc.mismatch || []);
+  const mismBadge = mism.length
+    ? `<span class="no">${mism.length} 处数字与计算器不符（已按计算器覆盖）</span>` : "";
   const badBadge = nBad
     ? `<span class="no">${nBad} 次调用失败（缺计算器？）</span>` : "";
   const dyn = d.dynamic === true ? '<span class="ok">模型生成的追问</span>'
@@ -961,11 +965,15 @@ function stagesHtml(d) {
   const calcRows = (calc.executed || []).map(r =>
     `<li><code>${esc(r.calc)}</code> → <b>${esc(String(r.value))} ${esc(r.unit || "")}</b>
       <span class="muted">（${esc(JSON.stringify(r.inputs || {}))}）</span></li>`).join("");
-  const calcBox = nCalc
-    ? `<details class="think"><summary>计算器真的算了这 ${nCalc} 笔（后端执行，非模型心算）</summary>
-        <ul class="stages">${calcRows}</ul></details>` : "";
+  const calcBox = (nCalc || mism.length)
+    ? `<details class="think" ${mism.length ? "open" : ""}>
+        <summary>计算器真的算了这 ${nCalc} 笔（后端执行，非模型心算）${mism.length
+          ? " · 其中 " + mism.length + " 处模型写的数不对，已改" : ""}</summary>
+        <ul class="stages">${calcRows}${mism.map(x =>
+          `<li><code>${esc(x.calc)}</code> 模型写 <b style="color:var(--warn)">${esc(x.模型写的)}</b>
+            → 计算器算 <b>${esc(x.计算器算的)}</b></li>`).join("")}</ul></details>` : "";
   return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${thinkNote}`
-    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${badBadge} ${dyn}</div>
+    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${mismBadge} ${badBadge} ${dyn}</div>
           <details class="think" ${nThink ? "open" : ""}><summary>执行过程（${(d.stages || []).length} 步${nThink ? "，含推理" : ""}）</summary><ul class="stages">${st}</ul></details>`
     + calcBox;
 }
