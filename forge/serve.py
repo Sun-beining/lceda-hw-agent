@@ -234,7 +234,8 @@ def daily_report() -> Dict[str, Any]:
             cnt = sum(1 for x in gaps if x.get("value") == g.get("value"))
             hits = kb.search(v, 1)
             cov = ""
-            if hits and (hits[0].get("_score") or 0) >= 3:
+            # 阈值 8：实测 555 那条得 17 分（真覆盖），"台灯"只得 3 分（2-gram 噪声）
+            if hits and (hits[0].get("_score") or 0) >= 8:
                 cov = "　→ 已有条目 %s（可能已覆盖）" % hits[0]["id"]
             lines.append("- %s（出现 %d 次）%s" % (v, cnt, cov))
         lines.append("")
