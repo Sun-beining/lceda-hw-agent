@@ -700,6 +700,63 @@ def _slot_fallback(message: str) -> List[Dict]:
     return [dict(s, impact="") for s in missing_slots(message, {})] or [dict(s, impact="") for s in SLOTS]
 
 
+# ── 联网：DeepSeek 服务端搜索（方案 C）──────────────────────────
+# 官方：POST https://api.deepseek.com/v1/tools/search
+#   body {query, count, ori_question, need_content}
+#   返回 results[{title,url,snippet,summary,rerank_score}]
+# 权威源优先（datasheet / 应用笔记 / 开源硬件），电商与论坛靠后
+AUTH_DOMAINS = ("ti.com", "analog.com", "microchip.com", "st.com", "nxp.com",
+                "infineon.com", "renesas.com", "espressif.com", "oshwhub.com",
+                "lceda.cn", "eepw.com.cn", "elecfans.com", "waveshare.com",
+                "github.com", "allaboutcircuits.com")
+
+
+def _rank_web(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按'是否权威源 + 检索分'重排；电商/聚合页降权。"""
+    def key(it):
+        host = (it.get("url") or "").lower()
+        auth = 1 if any(d in host for d in AUTH_DOMAINS) else 0
+        junk = 1 if any(d in host for d in ("amazon.", "jd.com", "taobao", "tmall",
+                                           "tokopedia", "alibaba", "1688.com",
+                                           "zhihu.com/question")) else 0
+        return (-auth, junk, -(it.get("score") or 0))
+    return sorted(items, key=key)
+
+
+def web_search(query: str, count: int = 5, timeout: int = 30) -> Dict[str, Any]:
+    key = _env("DEEPSEEK_API_KEY").strip()
+    if not key:
+        return {"ok": False, "error": "NO_KEY(DEEPSEEK_API_KEY)", "results": []}
+    body = json.dumps({"query": query[:120], "count": max(1, min(count, 10)),
+                       "ori_question": query[:120], "need_content": False}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.deepseek.com/v1/tools/search", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        items = []
+        for it in (d.get("results") or []):
+            sc = float(it.get("rerank_score") or 0)
+            items.append({"title": str(it.get("title") or "")[:120],
+                          "url": str(it.get("url") or "")[:300],
+                          "snippet": str(it.get("snippet") or "")[:200],
+                          "summary": str(it.get("summary") or "")[:900],
+                          "score": sc})
+        items = _rank_web(items)[:count]
+        _add_call(kind="tool", name="联网检索", tool="deepseek_web_search",
+                  ms=int((time.time() - t0) * 1000),
+                  detail={"query": query[:60], "命中": len(items),
+                          "来源": [i["url"] for i in items[:5]]})
+        return {"ok": True, "results": items, "ms": int((time.time() - t0) * 1000)}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": "HTTP %s %s" % (e.code, e.read()[:150].decode("utf-8", "replace")),
+                "results": []}
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:120]), "results": []}
+
+
 def _system_prompt() -> str:
     """★ 2026-12-07 调整（用户要求）：
        只预先提供三样工具；**结构与文风不限制**，按用户习惯来。
@@ -730,7 +787,8 @@ def _system_prompt() -> str:
     )
 
 
-def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
+def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict],
+                 web: Optional[Dict[str, Any]] = None) -> str:
     lines = ["用户需求：%s" % req, "", "已确认参数："]
     if slots:
         for k, v in slots.items():
@@ -743,6 +801,11 @@ def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict]) -> str:
         lines.append("- [%s] %s｜%s｜适用：%s｜依据：%s %s（可信度 %s）"
                      % (e["id"], e["title"], e["claim"], e["when"],
                         ev.get("source"), ev.get("locator"), ev.get("confidence")))
+    if web and web.get("results"):
+        lines += ["", "外部资料（联网检索，可引用为 [EXT:url]，注意标注'未在本机校验'）："]
+        for i, it in enumerate(web["results"][:5], 1):
+            lines.append("%d. %s —— %s\n   摘要：%s" %
+                         (i, it["title"], it["url"], it["summary"] or it["snippet"]))
     mem = memory.context("guide", req, limit=6)
     if mem:
         lines += ["", mem]
@@ -766,6 +829,34 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
                       "条目": [e["id"] for e in entries],
                       "标题": [e["title"][:24] for e in entries]})
     stages.append(_stage("检索知识库", t, n=len(entries)))
+
+    # 知识库覆盖弱时自动联网补资料。
+    # 判据不是"最高分"，而是**覆盖广度**：≥3 分的条目少于 3 条 = 撑不住这个需求。
+    # （实测：继电器需求 top=9 分，但只有 2 条够分 —— 只看最高分会误判成"已覆盖"）
+    web: Optional[Dict[str, Any]] = None
+    _strong = [e for e in entries if (e.get("_score") or 0) >= 3]
+    _top = (entries[0].get("_score") or 0) if entries else 0
+    if _top < 8 or len(_strong) < 3:
+        t = time.time()
+        # 两条查询：① 需求原话（找同类板）② 命中的知识条目标题（找原理级资料）
+        # 单靠需求原话只会搜到商品页；加上技术词才搜得到应用笔记
+        _qs = ["%s 参考电路 原理图" % message[:60]]
+        if entries:
+            _qs.append("%s 应用笔记 设计要点" % entries[0]["title"][:50])
+        _merged, _seen = [], set()
+        for _q in _qs:
+            _r = web_search(_q, 5)
+            for it in (_r.get("results") or []):
+                if it["url"] in _seen:
+                    continue
+                _seen.add(it["url"]); _merged.append(it)
+        web = {"ok": bool(_merged), "results": _rank_web(_merged)[:6],
+               "error": "" if _merged else "no results"}
+        stages.append(_stage("联网检索" if web.get("ok") else "联网检索（失败，跳过）",
+                             t, n=len(web.get("results") or []),
+                             err=(web.get("error") or "")[:60]))
+        if not web.get("ok"):
+            web = None
 
     t = time.time()
     d = reuse.plan(message)
@@ -791,7 +882,8 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     stages.append(_stage("确认项已齐（跳过追问）", t, n=len(slots)))
 
     t = time.time()
-    md, used, err = _llm(_system_prompt(), _user_prompt(message, slots, entries),
+    md, used, err = _llm(_system_prompt(),
+                         _user_prompt(message, slots, entries, web),
                          timeout=300, model=model, thinking=thinking, max_tokens=8192)
     stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
                          t, model=used or "-", error=err or ""))
@@ -855,6 +947,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
             cite_ok=c.ok, model=used)
     return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
+            "web": [{"title": w["title"], "url": w["url"]} for w in ((web or {}).get("results") or [])][:5],
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
 

@@ -981,6 +981,13 @@ function showDoc(d, bubble) {
   renderMd(LAST_MD, TAB);
   bubble.innerHTML = `<p>已生成：<b>${LAST_MD.split("\n").length}</b> 行 · ${d.elapsed_ms}ms</p>`
     + stagesHtml(d) + traceHtml(d)
+    + ((d.web || []).length
+        ? `<details class="think"><summary>联网来源（${d.web.length} 条，可点开核对）</summary>
+             <ul class="stages">${d.web.map(w =>
+               `<li><span><a href="${esc(w.url)}" target="_blank" rel="noreferrer"
+                 style="color:var(--accent-ink)">${esc(w.title || w.url)}</a></span></li>`).join("")}</ul>
+           </details>`
+        : "")
     + (d.llm_error ? `<p class="hint">模型不可用（${esc(d.llm_error)}），已降级为规则拼装。</p>` : "")
     + (d.kb_gap ? `<p class="hint" style="color:var(--warn)">证据不足（引用率 ${Math.round(((d.cite||{}).ratio||0)*100)}%）：
         这个领域知识库还没覆盖，已记入优化模型待办。下面内容请当作"方向"而不是"结论"。</p>`
