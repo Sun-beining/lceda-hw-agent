@@ -497,6 +497,7 @@ function askHtml(qs, meta) {
       <div class="q-t">${i + 1}. ${esc(s.q || s.name)}</div>
       ${s.why ? `<div class="q-w">为什么要问：${esc(s.why)}</div>` : ""}
       ${s.impact ? `<div class="q-w">不确认会怎样：${esc(s.impact)}</div>` : ""}
+      ${s.ref ? `<div class="q-w">依据：${esc(s.ref)}</div>` : ""}
       <div class="opts">
         ${(s.opts || []).map(o => `<label class="opt"><input type="radio" name="${s.k}" value="${esc(o)}"><span>${esc(o)}</span></label>`).join("")}
       </div>
@@ -933,11 +934,18 @@ function reportHtml(auditRes, optRes) {
   let out = "";
   if (auditRes && auditRes.report) {
     const r = auditRes.report, iss = (r.issues || []);
+    const cr = r.cross;
+    const crBadge = cr ? `<span class="ok" style="margin-left:6px">已由 ${esc(cr.model)} 复核 ${cr.checked} 条，降级 ${cr.demoted} 条</span>` : "";
     out += `<div class="report"><div class="rp-h">检查报告 · <span class="${r.verdict === "pass" ? "v-pass" : "v-re"}">${esc(r.verdict)}</span>
-      · ${iss.length} 条 · ${auditRes.elapsed_ms}ms · ¥${Number((auditRes.usage||{}).cost_cny||0).toFixed(4)}</div>
+      · ${iss.length} 条 · ${auditRes.elapsed_ms}ms · ¥${Number((auditRes.usage||{}).cost_cny||0).toFixed(4)}${crBadge}</div>
       <div>${esc(r.summary || "")}</div>
-      <ol>${iss.map(i => `<li><b>[${esc(i.severity)}]</b> ${esc(i.what)}
-        <span class="rw">定位：${esc(i.where)}<br>改法：${esc(i.fix)}</span></li>`).join("")}</ol></div>`;
+      <ol>${iss.map(i => {
+        const mk = i.verified === true ? '<span class="ok">✔ 复核成立</span>'
+          : i.verified === false ? '<span class="no">✘ 复核不成立</span>' : "";
+        return `<li><b>[${esc(i.severity)}]</b> ${esc(i.what)} ${mk}
+        <span class="rw">定位：${esc(i.where)}<br>改法：${esc(i.fix)}`
+        + (i.verify_note ? `<br>复核依据：${esc(i.verify_note)}` : "") + `</span></li>`;
+      }).join("")}</ol></div>`;
   }
   if (optRes && optRes.report) {
     const r = optRes.report, ss = (r.suggestions || []);

@@ -429,7 +429,20 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         return "", "", "%s: %s" % (type(e).__name__, str(e)[:160])
 
 
+# ══ 四模型统一铁律（用户 2026-12-08 定的，注入所有 system prompt）══
+HOUSE_RULES = """【铁律，四个模型都必须遵守】
+1. 任何数字必须由计算器算出（调用给出的计算器），禁止心算、禁止"大概"。
+2. 任何结论必须给可验证出处：标准号（IPC-2221/2141…）、专业书（书名+章节）、
+   或器件 datasheet（型号+参数名）。给不出出处就写"无依据，待确认"。
+3. 公式必须核对量纲与适用区间；用错区间的公式等于编数字。
+4. 不确定就标"不确定"，禁止编造器件、参数、页码。
+5. 现实项目出错会放大成本 —— 宁可多问一句，也不要猜。
+"""
+
+
 CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 需求沟通阶段。
+""" + HOUSE_RULES + """
+
 你手上只有三样东西：知识库（原理图设计知识）、经验库（K-LESSON 踩过的坑）、计算器。
 用户会给一句产品需求。你要找出：**必须先确认、否则设计一定会做错的参数**。
 如果"你记得"里有用户已经答过的，不要再问。
@@ -437,10 +450,14 @@ CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 �
 硬规则：
 1. 只问真正影响设计的：供电架构、电流量级、层数与是否需要控阻抗、接口电平、热/散热、结构尺寸、认证与成本边界。
 2. **不要问需求里已经写明的**。如果需求写"锂电池供电"，就别再问"电从哪来"。
-3. 3~6 个，宁少不滥；每问都必须能说出"不确认会导致什么具体的错"。
+3. **数量不限**（只限轮数，每轮可以问很多）—— 现实项目出错会放大成本，
+   所以要把"会导致返工/炸板"的点一次问透；但每问都必须能说出"不确认会导致什么具体的错"，
+   不要凑数。
 4. 每个问题给 2~4 个候选答案，最后一个通常是"还没定"。
-5. 只输出 JSON（这是接口要求，不是文风要求），不要解释文字：
-{"questions":[{"key":"英文短键","q":"问题","why":"为什么要问","impact":"不确认会怎样","opts":["选项1","选项2"]}]}
+5. 每问必须带 ref（依据）：标准号 / 专业书章节 / datasheet 参数名；给不出就写"经验，无标准依据"。
+6. 只输出 JSON（这是接口要求，不是文风要求），不要解释文字：
+{"questions":[{"key":"英文短键","q":"问题","why":"为什么要问","impact":"不确认会怎样",
+  "ref":"依据（标准/书/datasheet）","opts":["选项1","选项2"]}]}
 """
 
 
@@ -501,7 +518,8 @@ def clarify(message: str, model: str = "") -> Dict:
             "q": str(q.get("q") or ""),
             "why": str(q.get("why") or ""),
             "impact": str(q.get("impact") or ""),
-            "opts": [str(o) for o in q.get("opts")][:5],
+            "ref": str(q.get("ref") or "")[:120],
+            "opts": [str(o) for o in q.get("opts")][:6],
             "gate": "",
         })
     try:
@@ -520,10 +538,12 @@ def clarify(message: str, model: str = "") -> Dict:
 
 
 DISCUSS_SYSTEM = """你是硬件设计的「指导模型」，正与用户就一个需求做多轮澄清。
+""" + HOUSE_RULES + """
+
 你会拿到：原始需求 + 已经问过并得到回答的问答对（可能为空）。
 
 你的任务：判断**是否还有必须先确认、否则会做错的点**。
-· 若还有：输出最多 3 个新问题（**不许重复已问过的**），格式同下
+· 若还有：**数量不限**（不设 3 条上限），但**不许重复已问过的**，格式同下
 · 若没有了：输出 {"ready": true, "reason": "为什么可以开始"}
 · 若用户答得含糊：可以就同一点追问，但要说清"上次答的是X，还需要Y"
 只输出 JSON：{"ready": false, "questions":[{"key","q","why","impact","opts":[...]}]}
@@ -560,13 +580,14 @@ def discuss(message: str, qa: List[Dict], round_no: int = 2, model: str = "") ->
 
     qs = d.get("questions") or []
     out = []
-    for i, q in enumerate(qs[:3]):
+    for i, q in enumerate(qs[:20]):
         if not isinstance(q, dict) or not q.get("q"):
             continue
         out.append({"k": str(q.get("key") or ("r%d_%d" % (round_no, i))),
                     "name": str(q.get("q"))[:40], "q": str(q.get("q")),
                     "why": str(q.get("why") or ""), "impact": str(q.get("impact") or ""),
-                    "opts": [str(o) for o in (q.get("opts") or [])][:5] or ["是", "否", "还没定"],
+                    "ref": str(q.get("ref") or "")[:120],
+                    "opts": [str(o) for o in (q.get("opts") or [])][:6] or ["是", "否", "还没定"],
                     "gate": ""})
     _u = _total_usage()
     _record("discuss", int((time.time() - t0) * 1000), True,
@@ -577,6 +598,7 @@ def discuss(message: str, qa: List[Dict], round_no: int = 2, model: str = "") ->
 
 
 AUDIT_SYSTEM = """你是「检查模型」，独立审查另一位模型（指导模型）写的硬件设计指导文件。
+""" + HOUSE_RULES + """
 你的立场是**挑毛病**，不是帮忙润色。
 
 审这几类：
@@ -585,6 +607,9 @@ AUDIT_SYSTEM = """你是「检查模型」，独立审查另一位模型（指�
 3. 遗漏（这个需求明显该提却没提的：保护、去耦、热、ESD、工艺极限…）
 4. 自相矛盾（前后说法打架）
 5. 不可执行（说了等于没说，如"注意信号完整性"却不给判据）
+6. **数字是否来自计算器**：手算/估算的数字一律算问题
+7. **出处是否真实**：引用的标准号/书名/页码是否存在（编造出处比没出处更严重）
+8. **公式适用区间**：用错区间（如用微带公式算带状线）也算错误
 
 只输出 JSON：
 {"verdict":"pass|rework","summary":"一句话结论",
@@ -592,7 +617,40 @@ AUDIT_SYSTEM = """你是「检查模型」，独立审查另一位模型（指�
 不要重复原文，不要客套。"""
 
 
-def audit(md: str, message: str, model: str = "") -> Dict:
+VERIFY_SYSTEM = """你是独立复核员。别人给了你一份硬件设计文档的片段，和几条"审查意见"。
+你的任务：逐条判断这些意见**是否成立**（是否真的能在文档/事实中找到依据）。
+
+严格标准：
+- 如果意见提到的器件/概念**在文档里根本不存在**，判 ok=false（这是审查员自己编的）
+- 如果意见是"建议补充 X"这类风格问题，判 ok=true（成立但不严重）
+- 拿不准就判 ok=false，宁可漏掉一条，也不要放过一条编造
+
+只输出 JSON：{"verdicts":[{"idx":1,"ok":true,"why":"一句依据"}]}
+"""
+
+
+def _cross_verify(md: str, issues: List[Dict], model: str) -> Dict[str, Any]:
+    """让另一个模型逐条复核 high 级意见，过滤幻觉。返回 {idx: {ok, why}}。"""
+    highs = [(i, x) for i, x in enumerate(issues) if x.get("severity") == "high"]
+    if not highs:
+        return {}
+    lines = ["文档片段（截断）：", md[:6000], "", "审查意见："]
+    for n, (i, x) in enumerate(highs, 1):
+        lines.append("%d. %s" % (n, x.get("what", "")[:200]))
+    out, used, err = _llm(VERIFY_SYSTEM, "\n".join(lines), timeout=180,
+                          model=model, thinking=False, max_tokens=1500)
+    if err:
+        return {}
+    d = _parse_json_loose(out) or {}
+    res = {}
+    for k, v in enumerate(d.get("verdicts") or [], 1):
+        if 1 <= k <= len(highs):
+            res[highs[k - 1][0]] = {"ok": bool(v.get("ok")), "why": str(v.get("why") or "")[:120]}
+    return res
+
+
+def audit(md: str, message: str, model: str = "", cross: bool = True,
+          cross_model: str = "") -> Dict:
     """检查模型开工：给指导模型的产出出审查报告。"""
     if not model:
         model = pick_role_models().get("checker", "")
@@ -617,6 +675,24 @@ def audit(md: str, message: str, model: str = "") -> Dict:
                     "what": str(i.get("what") or "")[:300],
                     "fix": str(i.get("fix") or "")[:300]} for i in issues[:12]],
     }
+    # ★ 检查模型可以直接找另一个模型核对（质检通道，不需用户批准）
+    cross_info: Dict[str, Any] = {}
+    if cross and rep["issues"]:
+        cm = cross_model or ("deepseek-flash" if "glm" in (used or "") else "glm-4-flash")
+        vr = _cross_verify(md, rep["issues"], cm)
+        if vr:
+            demoted = 0
+            for idx, v in vr.items():
+                it = rep["issues"][idx]
+                it["verified"] = v["ok"]
+                it["verify_note"] = v["why"]
+                if not v["ok"]:
+                    it["severity"] = "low"
+                    it["what"] = "（复核不成立，已降级）" + it["what"]
+                    demoted += 1
+            cross_info = {"model": cm, "checked": len(vr), "demoted": demoted}
+            rep["cross"] = cross_info
+
     try:
         memory.append("checker", "audit", "审查指导模型产出",
                       "verdict=%s issues=%d %s" % (rep["verdict"], len(rep["issues"]),
@@ -633,6 +709,7 @@ def audit(md: str, message: str, model: str = "") -> Dict:
 
 
 OPT_SYSTEM = """你是「优化模型」，负责让这个 agent 本身越来越好。
+""" + HOUSE_RULES + """
 你会拿到最近的运行数据：调用耗时/成本、引用率、知识库缺口、检查模型的判定、追问轮次。
 你的任务是给出**对 agent 自身**的优化建议（不是对用户电路的）。
 
@@ -768,7 +845,7 @@ def _system_prompt() -> str:
                           else fn.__code__.co_argcount - len(fn.__defaults__))))
         calcs.append("- %s：%s（前提：%s）" % (name, r["formula"], "；".join(r["assumptions"][:2])))
     return (
-        "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n"
+        "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n" + HOUSE_RULES + "\n"
         "**预置三样工具**（优先用它们）：\n"
         "· 知识库条目（id / 出处 / 适用条件）\n"
         "· 经验库（K-LESSON-*，实际踩过的坑）\n"
@@ -1066,7 +1143,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/audit":
                 self._json(audit(body.get("md") or "", body.get("message") or "",
-                                 body.get("model") or ""))
+                                 body.get("model") or "",
+                                 cross=bool(body.get("cross", True)),
+                                 cross_model=body.get("cross_model") or ""))
                 return
             if route == "/api/optimize":
                 self._json(optimize(int(body.get("window") or 12), body.get("model") or ""))
