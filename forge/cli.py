@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from typing import Any, Dict, List
 
@@ -220,6 +221,82 @@ def cmd_demo(args) -> int:
     return 0 if res.final == "PASS" else 1
 
 
+def _emit(obj, as_json: bool) -> None:
+    """给 agent 用的输出：--json 时 stdout 只有一段可解析 JSON，不带任何装饰。"""
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False, indent=1))
+    else:
+        print(json.dumps(obj, ensure_ascii=False, indent=1))
+
+
+def cmd_cycle(args) -> int:
+    """★ 给 agent 的主入口：一次跑完 指导→检查→优化→造工具。
+
+    退出码是契约（别的 agent 靠它判断，不用解析文字）：
+      0 = 一次通过（检查模型判 pass）
+      1 = 需要返修 / 还有未拍板项
+      2 = 跑挂了
+    """
+    from . import serve
+    slots: dict = {}
+    for kv in (args.slot or []):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            slots[k.strip()] = v.strip()
+    if args.authorize:
+        slots["_authorize"] = "1"
+    try:
+        r = serve.cycle(args.req, slots, model=args.model or "",
+                        round_no=args.round, do_tool=not args.no_tool)
+    except Exception as e:                                # noqa: BLE001
+        print(json.dumps({"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])},
+                         ensure_ascii=False))
+        return 2
+    if args.out:
+        g = r.get("guide") or {}
+        if g.get("md"):
+            open(args.out, "w", encoding="utf-8").write(g["md"])
+    _emit(r, args.json)
+    if not r.get("ok"):
+        return 1
+    return 0 if r.get("first_pass") else 1
+
+
+def cmd_tools(args) -> int:
+    """工具自举：看缺口 / 让优化模型造 / 装进工具箱。"""
+    from . import serve, toolsmith
+    if args.action == "gaps":
+        _emit({"gaps": toolsmith.pending(), "calc_total": len(serve.calc.ALL)}, args.json)
+        return 0
+    if args.action == "draft":
+        gaps = toolsmith.pending()
+        if args.name:
+            gaps = [g for g in gaps if g.get("name") == args.name]
+        if not gaps:
+            _emit({"ok": False, "error": "没有这个缺口：%s" % (args.name or "(队列为空)")}, args.json)
+            return 1
+        r = toolsmith.draft(gaps[0],
+                            lambda s, u: serve._llm(s, u, timeout=240,
+                                                    model=args.model or "", max_tokens=2048),
+                            cross_call=lambda s, u: serve._llm(
+                                s, u, timeout=180,
+                                model=args.cross_model or
+                                ("glm-4-flash" if "deepseek" in (args.model or "deepseek")
+                                 else "deepseek-flash"), max_tokens=256))
+        _emit(r, args.json)
+        return 0 if r.get("ok") else 1
+    if args.action == "install":
+        if not (args.name and args.file):
+            _emit({"ok": False, "error": "install 需要 --name 和 --file"}, args.json)
+            return 1
+        code = open(args.file, encoding="utf-8").read()
+        r = toolsmith.install(args.name, code)
+        _emit(r, args.json)
+        return 0 if r.get("ok") else 1
+    _emit({"ok": False, "error": "未知 action"}, args.json)
+    return 1
+
+
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="forge", description="铸板 Forge · 端到端硬件开发 Agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -258,6 +335,27 @@ def main(argv: List[str] | None = None) -> int:
     p8.add_argument("--task", default="把 case1 的原理图检查一遍并修好")
     p8.add_argument("--clean", action="store_true", help="不注入故障（应一轮通过）")
     p8.set_defaults(func=cmd_demo)
+
+    # ★ 给 agent 用的主入口：一次跑完四个模型
+    p9 = sub.add_parser("cycle", help="【给 agent】一次跑完 指导→检查→优化→造工具，输出 JSON")
+    p9.add_argument("--req", required=True, help="需求原话")
+    p9.add_argument("--slot", action="append", help="已拍板参数，key=value，可多次")
+    p9.add_argument("--authorize", action="store_true", help="授权 AI 自己定未定项")
+    p9.add_argument("--model", default="")
+    p9.add_argument("--round", type=int, default=1)
+    p9.add_argument("--no-tool", action="store_true", help="不自动造工具")
+    p9.add_argument("--out", default="", help="把指导文件写到这个路径")
+    p9.add_argument("--json", action="store_true", help="只输出 JSON（agent 解析用）")
+    p9.set_defaults(func=cmd_cycle)
+
+    p10 = sub.add_parser("tools", help="工具自举：缺口 / 造 / 装")
+    p10.add_argument("action", choices=["gaps", "draft", "install"])
+    p10.add_argument("--name", default="")
+    p10.add_argument("--file", default="", help="install 时读这个 .py 文件")
+    p10.add_argument("--model", default="")
+    p10.add_argument("--cross-model", default="", help="第二把尺子用哪家（默认换一家）")
+    p10.add_argument("--json", action="store_true")
+    p10.set_defaults(func=cmd_tools)
 
     args = ap.parse_args(argv)
     return args.func(args)

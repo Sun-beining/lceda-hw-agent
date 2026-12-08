@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import kb, memory
+from . import kb, memory, toolsmith
 from .calc import basic as calc
 from .judge import cite, reuse
 from .judge.cite import CALC_CALL_RE
@@ -125,10 +125,11 @@ ALERT_RULES = [
 
 
 def _record(kind: str, ms: int, ok: bool = True, tokens: int = 0, cost: float = 0.0,
-            cite_ok: Optional[bool] = None, model: str = "", err: str = "") -> None:
+            cite_ok: Optional[bool] = None, model: str = "", err: str = "",
+            first_pass: Optional[bool] = None) -> None:
     ACTIVITY.append({"ts": round(time.time(), 1), "kind": kind, "ms": ms, "ok": ok,
                      "tokens": tokens, "cost": cost, "cite_ok": cite_ok,
-                     "model": model, "err": err})
+                     "model": model, "err": err, "first_pass": first_pass})
 
 
 def watch_metrics(window: int = 20) -> Dict[str, Any]:
@@ -136,8 +137,10 @@ def watch_metrics(window: int = 20) -> Dict[str, Any]:
     n = len(items)
     if not n:
         return {"n": 0, "err_rate": 0.0, "cite_fail_rate": 0.0, "avg_ms": 0,
-                "max_cost": 0.0, "sum_cost": 0.0, "sum_tokens": 0}
+                "max_cost": 0.0, "sum_cost": 0.0, "sum_tokens": 0,
+                "first_pass_rate": None, "n_audit": 0}
     cites = [i for i in items if i.get("cite_ok") is not None]
+    audits = [i for i in items if i.get("first_pass") is not None]
     return {
         "n": n,
         "err_rate": sum(1 for i in items if not i["ok"]) / n,
@@ -146,6 +149,10 @@ def watch_metrics(window: int = 20) -> Dict[str, Any]:
         "max_cost": max(i["cost"] for i in items),
         "sum_cost": round(sum(i["cost"] for i in items), 5),
         "sum_tokens": sum(i["tokens"] for i in items),
+        # ★ 一次通过率：检查模型第一次就判 pass 的比例。这是"四模型协同"的总分。
+        "n_audit": len(audits),
+        "first_pass_rate": (round(sum(1 for i in audits if i["first_pass"]) / len(audits), 3)
+                            if audits else None),
     }
 
 
@@ -452,6 +459,27 @@ HOUSE_RULES = """【铁律，四个模型都必须遵守】
 5. 现实项目出错会放大成本 —— 宁可多问一句，也不要猜。
 """
 
+# ★ 2026-12-08 用户要求：**让其它三个模型都知道自己的产出会被检查模型审**。
+#   否则它们会"先交上去再说"，把返工成本推给下游。
+SELF_CHECK = """【你的产出会被「检查模型」逐条审查 —— 目标是**一次通过**】
+检查模型会核对四件事，任一条不过就打回重做：
+ ① 数字：有没有真的走计算器？（挂着 [CALC:name] 名头却没执行，比心算更严重）
+ ② 出处：每条技术断言有没有 [K-xxx] / [EXT:...]？编造出处会被交叉复核抓出来。
+ ③ 公式：量纲对不对？适用区间对不对？（用错区间的公式 = 编数字）
+ ④ 可执行性：有没有把没定的事丢给下游？指导文件里出现"待你确认"= 不合格。
+
+**交之前自己先过一遍这四条。** 拿不准的宁可标"不确定"或先问，也不要蒙一个数交上去 ——
+检查模型会退回，退回一次的成本比多问一句高得多。
+"""
+
+# ★ 工具自举：模型发现缺工具 → 报给优化模型 → 优化模型出实现 → 人批准后入库。
+TOOL_GAP_RULE = """【发现缺工具怎么办 —— 不要硬算，也不要放弃】
+如果你要算的东西没有对应的计算器，**不要心算、不要编一个计算器名**，按这个格式写：
+    〔缺工具：名字｜公式｜需要哪些参数｜为什么需要〕
+后端会把这条报给「优化模型」，由它生成实现、验证黄金值后放进工具箱。
+这样下一个需求就有这支计算器了 —— 你在这里报一次，后面所有项目都受益。
+"""
+
 
 CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 需求沟通阶段。
 """ + HOUSE_RULES + """
@@ -621,7 +649,7 @@ def _emit_clarify(qs: List[Dict], used: str, t0: float, message: str,
 
 
 DISCUSS_SYSTEM = """你是硬件设计的「指导模型」，正与用户就一个需求做多轮澄清。
-""" + HOUSE_RULES + """
+""" + HOUSE_RULES + SELF_CHECK + """
 
 你会拿到：原始需求 + 已经问过并得到回答的问答对（可能为空）。
 
@@ -681,7 +709,7 @@ def discuss(message: str, qa: List[Dict], round_no: int = 2, model: str = "") ->
 
 
 AUDIT_SYSTEM = """你是「检查模型」，独立审查另一位模型（指导模型）写的硬件设计指导文件。
-""" + HOUSE_RULES + """
+""" + HOUSE_RULES + SELF_CHECK + """
 你的立场是**挑毛病**，不是帮忙润色。
 
 审这几类：
@@ -790,14 +818,15 @@ def audit(md: str, message: str, model: str = "", cross: bool = True,
         pass
     _u = _total_usage()
     _record("audit", int((time.time() - t0) * 1000), True,
-            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used,
+            first_pass=(rep["verdict"] == "pass"))
     return {"ok": True, "model": used, "report": rep, "md": out,
             "calls": list(CALLS), "usage": _u,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
 OPT_SYSTEM = """你是「优化模型」，负责让这个 agent 本身越来越好。
-""" + HOUSE_RULES + """
+""" + HOUSE_RULES + SELF_CHECK + """
 你会拿到最近的运行数据：调用耗时/成本、引用率、知识库缺口、检查模型的判定、追问轮次。
 你的任务是给出**对 agent 自身**的优化建议（不是对用户电路的）。
 
@@ -869,6 +898,79 @@ def optimize(window: int = 12, model: str = "") -> Dict:
     return {"ok": True, "model": used, "report": rep, "md": out,
             "calls": list(CALLS), "usage": _u,
             "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+def cycle(message: str, slots: Dict[str, str], model: str = "",
+          round_no: int = 1, do_tool: bool = True) -> Dict:
+    """★ 一次编排跑完四模型：指导出稿 → 检查审 → 优化给建议 → 有缺口就造工具。
+
+    用户原话：「只要有一个模型动了，那么其它三个模型就会自动工作，完成他们的职责。」
+    所以这里不是"四个按钮"，是**一条链**。每一步的产物都留在返回里，可单独下钻。
+
+    失败不中断：检查挂了不影响出稿，优化挂了不影响检查 —— 但**失败原因必须回传**。
+    """
+    t0 = time.time()
+    out: Dict[str, Any] = {"steps": []}
+
+    # ① 指导模型
+    d = ask(message, slots, model=model, round_no=round_no)
+    out["guide"] = d
+    out["steps"].append({"role": "guide", "ok": d.get("kind") == "doc",
+                         "ms": d.get("elapsed_ms"),
+                         "note": "出稿 %d 字" % len(d.get("md") or "") if d.get("kind") == "doc"
+                                 else "转追问 %d 条" % len(d.get("questions") or [])})
+    if d.get("kind") != "doc":
+        # 还没拍板完 —— 后面三步没东西可审，直接返回（这正是"问清楚再出稿"）
+        out["ok"] = False
+        out["stopped_at"] = "guide（还有未拍板项）"
+        out["elapsed_ms"] = int((time.time() - t0) * 1000)
+        return out
+
+    md = d.get("md") or ""
+
+    # ② 检查模型
+    a = audit(md, message)
+    out["checker"] = a
+    rep = a.get("report") or {}
+    out["steps"].append({"role": "checker", "ok": bool(a.get("ok")),
+                         "ms": a.get("elapsed_ms"),
+                         "note": "verdict=%s 意见%d条" % (rep.get("verdict"),
+                                                    len(rep.get("issues") or []))})
+
+    # ③ 优化模型
+    o = optimize(12, model="")
+    out["optimizer"] = o
+    orep = o.get("report") or {}
+    out["steps"].append({"role": "optimizer", "ok": bool(o.get("ok")),
+                         "ms": o.get("elapsed_ms"),
+                         "note": "建议 %d 条" % len(orep.get("suggestions") or [])})
+
+    # ④ 工具自举：有缺口就让优化模型造一支（只造不装，装要人点）
+    if do_tool:
+        try:
+            gaps = toolsmith.pending()
+            if gaps:
+                g = gaps[0]
+                _dmodel = model or pick_role_models().get("optimizer", "")
+                _cmodel = "glm-4-flash" if "deepseek" in (_dmodel or "") else "deepseek-flash"
+                dr = toolsmith.draft(
+                    g,
+                    lambda s, u: _llm(s, u, timeout=240, model=_dmodel, max_tokens=2048),
+                    cross_call=lambda s, u: _llm(s, u, timeout=180, model=_cmodel,
+                                                 max_tokens=256))
+                out["toolsmith"] = {"gap": g, "draft": dr,
+                                    "note": "验证通过，等你点「装进工具箱」" if dr.get("ok")
+                                            else "生成的实现没通过验证，已丢弃"}
+                out["steps"].append({"role": "toolsmith", "ok": bool(dr.get("ok")),
+                                     "note": "造 %s：%s" % (g.get("name"),
+                                                          "通过" if dr.get("ok") else "未通过")})
+        except Exception as e:                            # noqa: BLE001
+            out["toolsmith"] = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+    out["ok"] = True
+    out["elapsed_ms"] = int((time.time() - t0) * 1000)
+    out["first_pass"] = (rep.get("verdict") == "pass")
+    return out
 
 
 def _slot_fallback(message: str) -> List[Dict]:
@@ -1084,7 +1186,8 @@ def _system_prompt() -> str:
     """
     calcs = _calc_catalog()
     return (
-        "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n" + HOUSE_RULES + "\n"
+        "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n"
+        + HOUSE_RULES + "\n" + SELF_CHECK + "\n" + TOOL_GAP_RULE + "\n"
         "**预置三样工具**（优先用它们）：\n"
         "· 知识库条目（id / 出处 / 适用条件）\n"
         "· 经验库（K-LESSON-*，实际踩过的坑）\n"
@@ -1114,11 +1217,23 @@ def _system_prompt() -> str:
 def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict],
                  web: Optional[Dict[str, Any]] = None) -> str:
     lines = ["用户需求：%s" % req, "", "已确认参数："]
+    _auth = bool(slots.get("_authorize"))
     if slots:
         for k, v in slots.items():
+            if k.startswith("_"):
+                continue
             lines.append("- %s = %s" % (k, v))
     else:
         lines.append("（无）")
+    if _auth:
+        lines += ["", "★★ 用户已授权：**未定的事由你决定**。",
+                  "   · 不许再问、不许写「待你确认」，直接给出你的选择；",
+                  "   · 每个你替用户定的项，后面标 **[我定]** 并给一句依据（为什么这么定、代价是什么）；",
+                  "   · 如果你定的方案有风险，写清楚「若实际情况是 X，则要改成 Y」。"]
+    else:
+        lines += ["", "★ 参数已拍板 —— **正文里不许再出现「待确认/待定/需要你提供」**。",
+                  "   确实无法从已给条件推出的，写进文末「## 未覆盖范围」，说明为什么给不出，"
+                  "而不是把决定权丢回给用户。"]
     lines += ["", "可引用的知识条目（只能引用这些 id）："]
     for e in entries:
         ev = e.get("evidence") or {}
@@ -1139,11 +1254,84 @@ def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict],
 
 # ───────────────────────────── 业务流程 ─────────────────────────────
 
+# 文档里出现这些词 = 还有事没拍板。指导文件是**给执行模型干活用的**，
+# 带着"待你确认"交出去，等于把决策推回给人（违反分工原则）。
+PENDING_RE = re.compile(r"(待确认|待定|待你|请你?拍板|请你?确认|需要你确认|你说了算"
+                        r"|待回填|尚未确定|未确定|还没定|未定|TBD|需要你提供|待实测"
+                        r"|请你提供|由你决定|看你要|必须你确认|必须你定|由你拍板|等你确认)")
+
+
+# ★ 第二类"没定"：不是缺信息，而是**摆了几个方案让人选**。
+#   这类不算 AI 失职（取舍本来就该人定），但文档因此不是终稿，必须问。
+CHOICE_RE = re.compile(r"(任选其一|三选一|二选一|几选一|可选方向|请选择|你来选|"
+                       r"方案\s*[A-Ca-c]\s*[/／、]|两种方案|三种方案|取舍由你)")
+
+
+def pending_items(md: str) -> List[str]:
+    """扫出文档里"还没拍板"的地方。问句不算（那是正当的追问）。
+
+    ★ 长度阈值取 5，不取 8 —— 中文 7 个字（"电池容量待确认"）信息量已经足够，
+      阈值定 8 会把它整条滤掉。这是"按英文长度直觉设阈值"的典型错误。
+    ★ 否定式不算：模型写「不是"待确认"，是设计决策」时不该被**缺信息**规则抓，
+      但如果它后面摆了方案让人选，那就是 CHOICE 类 —— 仍然要问。
+    """
+    NEG = ("不是", "并非", "而非", "不等于", "不算", "无需", "不用", "不需要")
+    out: List[str] = []
+    for l in (md or "").splitlines():
+        s = l.strip().lstrip("-*#> ").strip()
+        s = re.sub(r"\*\*|`|^\|+|\|+$", "", s).strip()
+        if len(s) < 5:
+            continue
+        if s.endswith(("？", "?")):
+            continue
+        if CHOICE_RE.search(s):                # 摆了方案让人选 —— 无论措辞如何都算没定
+            out.append(s[:180])
+            continue
+        m = PENDING_RE.search(s)
+        if not m:
+            continue
+        # 命中词前面 6 个字里有否定词 ⇒ 模型是在**否认**"待确认"，不是在留尾巴
+        if any(n in s[max(0, m.start() - 6):m.start()] for n in NEG):
+            continue
+        out.append(s[:180])
+    return out
+
+
+def _pend_to_questions(pend: List[str]) -> List[Dict]:
+    """把"待拍板"的句子变成可点选的追问，让用户一次点完。"""
+    qs = []
+    for i, line in enumerate(pend[:12]):
+        # 取第一句做标题：优先按句号/分号切（冒号常是"结论："这种引导词，切了就剩俩字）
+        parts = re.split(r"[。；;]", line)
+        head = parts[0].strip() if len(parts[0].strip()) >= 10 else line.strip()
+        head = re.sub(r"^(结论|注意|提醒|小结|补充|建议)[:：]\s*", "", head)
+        head = head[:60]
+        is_choice = bool(CHOICE_RE.search(line))
+        qs.append({
+            "k": "pend%d" % i,
+            "name": head[:40],
+            "q": ("这是个取舍，得你定：%s" if is_choice else "这一项还没定：%s —— 怎么定？")
+                 % head,
+            "why": ("取舍是人的事（成本/散热/工期怎么排），AI 不该替你选；"
+                    if is_choice else
+                    "不定下来，执行模型会自己猜；猜错了要在实物上返工。"),
+            "impact": "影响选型与后续所有计算",
+            "ref": "出自本次草稿（待拍板项）",
+            "opts": ["按你的建议定，并标 [我定] + 给依据",
+                     "我来指定具体值（在补充框里写）",
+                     "这项不需要，删掉"],
+            "gate": "",
+        })
+    return qs
+
+
 def ask(message: str, slots: Dict[str, str], model: str = "",
-        thinking: bool = False) -> Dict:
+        thinking: bool = False, round_no: int = 1) -> Dict:
     _reset_calls()
     t_all = time.time()
     stages: List[Dict] = []
+    # 用户授权 AI 自己定（"你定吧/按你建议"）—— 此时不许再问，全部标 [我定]
+    _authorized = bool(slots.get("_authorize"))
 
     t = time.time()
     entries = kb.search(message, 6)
@@ -1268,6 +1456,13 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
                           tags=["calc-gap"] + seen[:4])
         except Exception:                                 # noqa: BLE001
             pass
+    # ★ 工具自举：模型主动申报的缺口（〔缺工具：名字｜公式｜参数｜为什么〕）
+    try:
+        _n_gap = toolsmith.record_gaps(md)
+        if _n_gap:
+            stages.append(_stage("记录工具缺口（报给优化模型）", time.time(), n=_n_gap))
+    except Exception:                                     # noqa: BLE001
+        _n_gap = 0
     stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
     if not c.ok:
         # 证据不足通常不是模型的错，而是**知识库没覆盖这个领域**。
@@ -1287,6 +1482,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     except Exception:                                     # noqa: BLE001
         pass
     # ★ 双读者：同一份文件，给人看的是正文；给执行模型看的是这个结构化附录
+    _pend_final = pending_items(md)          # 追加附录前先扫，附录里的提问不算"没拍板"
     try:
         appendix = {
             "goal": message,
@@ -1296,6 +1492,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
             "kb_refs": [e["id"] for e in entries],
             "open_questions": [q.get("q") for q in
                                (missing_slots(message, slots) if not slots else [])],
+            "pending_decisions": _pend_final,
             "next_actions": ["按 specs 选型", "画原理图并过 ERC",
                              "布局后跑原生 DRC", "叠层与阻抗双算", "导出制造包"],
         }
@@ -1304,6 +1501,24 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     except Exception:                                     # noqa: BLE001
         pass
 
+    # ★ 出稿闸门：文档里若还有"待拍板"，不许当成品交付。
+    #   指导文件是给执行模型干活用的；带着"待你确认"交出去 = 把决策推回给人。
+    #   转成第二轮追问（草稿一起带回去，不浪费），答完再定稿。最多 2 轮，避免死循环。
+    #   ★ 必须在**追加附录之前**扫 —— 附录里的 open_questions 是正当的提问，不该被算成"没拍板"。
+    pend = _pend_final
+    if pend and not _authorized and round_no <= 2:
+        stages.append(_stage("出稿闸门：发现 %d 项未拍板 → 转追问" % len(pend), time.time()))
+        _u = _total_usage()
+        _record("ask", int((time.time() - t_all) * 1000), True,
+                _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
+        return {"kind": "ask", "questions": _pend_to_questions(pend),
+                "dynamic": True, "fallback": False,
+                "reason": "还有 %d 项没拍板 —— 先定完再出终稿，别让执行模型自己猜。" % len(pend),
+                "draft": md, "model": used, "usage": _u,
+                "cite": c.detail(), "stages": stages, "calls": list(CALLS),
+                "round": round_no,
+                "elapsed_ms": int((time.time() - t_all) * 1000)}
+
     _u = _total_usage()
     _record("ask", int((time.time() - t_all) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
@@ -1311,6 +1526,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
             "calc": {"executed": calc_rows, "failed": calc_bad},
+            "pending": pend, "is_draft": bool(pend),
             "web": [{"title": w["title"], "url": w["url"]} for w in ((web or {}).get("results") or [])][:5],
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
@@ -1386,6 +1602,11 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/kb":
             q = urllib.request.unquote(self.path.split("q=", 1)[1]) if "q=" in self.path else ""
             self._json({"query": q, "hits": kb.search(q, 5)})
+        elif p == "/api/tools/gaps":
+            # 工具自举：还没造出来的计算器
+            self._json({"gaps": toolsmith.pending(),
+                        "calc_total": len(calc.ALL),
+                        "auto": sorted(getattr(calc, "EXTRA_NAMES", set()) or set())})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1393,6 +1614,7 @@ class Handler(BaseHTTPRequestHandler):
         route = self.path.split("?")[0]
         if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss",
                          "/api/audit", "/api/optimize",
+                         "/api/tools/draft", "/api/tools/install", "/api/cycle",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
             self._json({"error": "not found"}, 404)
             return
@@ -1405,6 +1627,7 @@ class Handler(BaseHTTPRequestHandler):
         msg = (body.get("message") or "").strip()
         # optimize 不需要用户消息（它看的是运行数据）；其余接口必须有
         if (not msg and route not in ("/api/optimize", "/api/pref",
+                                      "/api/tools/draft", "/api/tools/install",
                                       "/api/watch/start", "/api/watch/stop", "/api/watch/report")):
             self._json({"error": "empty message"}, 400)
             return
@@ -1437,6 +1660,33 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/optimize":
                 self._json(optimize(int(body.get("window") or 12), body.get("model") or ""))
                 return
+            if route == "/api/cycle":
+                # ★ 一次跑完四模型（指导→检查→优化→造工具）
+                self._json(cycle(msg, body.get("slots") or {}, mdl,
+                                 round_no=int(body.get("round") or 1),
+                                 do_tool=bool(body.get("tool", True))))
+                return
+            if route == "/api/tools/draft":
+                # 优化模型造一支计算器（只造不装）
+                gap = body.get("gap") or {}
+                if not gap.get("name"):
+                    self._json({"ok": False, "error": "gap.name required"}, 400)
+                    return
+                self._json(toolsmith.draft(
+                    gap,
+                    lambda s, u: _llm(s, u, timeout=240,
+                                      model=body.get("model") or "", max_tokens=2048),
+                    cross_call=lambda s, u: _llm(
+                        s, u, timeout=180,
+                        model=body.get("cross_model") or
+                        ("glm-4-flash" if "deepseek" in (body.get("model") or "deepseek")
+                         else "deepseek-flash"),
+                        max_tokens=256)))
+                return
+            if route == "/api/tools/install":
+                # ★ 只有人能触发这一步 —— 模型不能自己改自己的尺子
+                self._json(toolsmith.install(body.get("name") or "", body.get("code") or ""))
+                return
             if route == "/api/discuss":
                 self._json(discuss(msg, body.get("qa") or [],
                                    int(body.get("round") or 2), mdl))
@@ -1445,7 +1695,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(clarify(msg, mdl))
             else:
                 self._json(ask(msg, body.get("slots") or {}, mdl,
-                               thinking=bool(body.get("thinking"))))
+                               thinking=bool(body.get("thinking")),
+                               round_no=int(body.get("round") or 1)))
         except Exception as e:                                # noqa: BLE001
             self._json({"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, 500)
 

@@ -91,7 +91,18 @@
          padding:6px 10px;font-size:12.5px;cursor:pointer}
   .ghost:hover{border-color:var(--accent);color:var(--accent-ink)}
 
-  .doc{flex:1; overflow:auto; padding:22px 26px 40px}
+  .doc{flex:1; overflow:auto; padding:22px 26px 40px; min-width:0}
+  /* ★ 2026-12-08 溢出治理：气泡/文档区里所有元素一律允许断词。
+     原来只有 .bubble 和 .doc pre 设了 wrap，`.doc p` / `.callout`（`>` 渲染成它）
+     / `.doc h3` 都没设 —— 长句（尤其带 **加粗** 和 `代码` 的）直接顶穿容器。 */
+  .doc p, .doc h1, .doc h2, .doc h3, .doc h4, .doc li, .doc .callout{
+    overflow-wrap:anywhere; word-break:break-word; max-width:100%}
+  .doc code{overflow-wrap:anywhere; word-break:break-all}
+  .doc pre{white-space:pre-wrap; word-break:break-word}
+  .bubble pre{white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word;
+              max-width:100%; max-height:300px; overflow:auto;
+              background:#f4fafa;border:1px solid #e3efef;border-radius:8px;
+              padding:8px;margin:4px 0 2px;font-size:11.5px;line-height:1.5}
   .empty{height:100%;display:grid;place-items:center;text-align:center;color:var(--muted);padding:30px}
   .empty h3{color:var(--ink-2);font-weight:600;margin:0 0 6px}
 
@@ -888,11 +899,12 @@ async function apiClarify(message, model) {
   return await r.json();
 }
 
-async function apiAsk(message, slots, model) {
+async function apiAsk(message, slots, model, round) {
   const r = await fetch("/api/ask", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message, slots: slots || {}, model: model || "",
+      round: round || 1,
       thinking: !!(document.getElementById("think") || {}).checked
     })
   });
@@ -1016,6 +1028,15 @@ function showDoc(d, bubble) {
     + (d.kb_gap ? " · 证据不足" : " · 引用通过"));
   renderMd(LAST_MD, TAB);
   bubble.innerHTML = `<p>已生成：<b>${LAST_MD.split("\n").length}</b> 行 · ${d.elapsed_ms}ms</p>`
+    + ((d.pending || []).length
+        ? `<div class="warnbox"><b>⚠ 这份还是草稿：还有 ${d.pending.length} 项没拍板</b>
+             <br>已问过 2 轮仍未定，下面这些是模型自己也没法替你决定的 ——
+             逐条确认后重出一版，才能交给执行模型。
+             <ul style="margin:6px 0 0;padding-left:18px">${d.pending.slice(0, 8).map(x =>
+               `<li>${esc(x)}</li>`).join("")}</ul>
+             <button class="ghost" id="btnAuthorize" style="margin-top:7px">都按你建议定（标 [我定]）</button>
+           </div>`
+        : `<p class="hint" style="color:var(--accent-ink)">✔ 参数已全部拍板 —— 可直接交给执行模型。</p>`)
     + stagesHtml(d) + traceHtml(d)
     + ((d.web || []).length
         ? `<details class="think"><summary>联网来源（${d.web.length} 条，可点开核对）</summary>
@@ -1032,7 +1053,8 @@ function showDoc(d, bubble) {
     + `<p class="hint">右侧可切页签、复制或下载 .md。</p>`
     + `<div class="rev"><button class="ghost" id="btnAudit">让检查模型审一遍</button>
          <button class="ghost" id="btnOpt">让优化模型给建议</button>
-         <button class="ghost" id="btnDaily">出优化日报</button></div>`
+         <button class="ghost" id="btnDaily">出优化日报</button>
+         <button class="ghost" id="btnTools">工具缺口</button></div>`
     + `<div id="rep"></div>`
     + `<div class="sup">
          <div class="sup-h">这是底稿 —— 要补什么、改哪里，你说了算（AI 不替你定）</div>
@@ -1046,6 +1068,12 @@ function showDoc(d, bubble) {
        </div>`;
   const rep = bubble.querySelector("#rep");
   const ba = bubble.querySelector("#btnAudit"), bo = bubble.querySelector("#btnOpt");
+  const bz = bubble.querySelector("#btnAuthorize");
+  if (bz) bz.onclick = async () => {
+    bz.disabled = true; bz.textContent = "重出终稿中…";
+    await finishApi(LAST_REQ, Object.assign({}, LAST_SLOTS, { _authorize: "1" }),
+                    bubble, LAST_MODEL, 3);
+  };
   if (ba) ba.onclick = async () => {
     ba.disabled = true; ba.textContent = "审查中（约 10~30 秒）…";
     try {
@@ -1072,6 +1100,61 @@ function showDoc(d, bubble) {
         <div style="max-height:320px;overflow:auto">${mdBlock(r.md || "")}</div></div>` + rep.innerHTML;
     } catch (e) { rep.innerHTML = `<p class="hint">日报失败：${esc(String(e.message || e))}</p>`; }
     bd.disabled = false; bd.textContent = "出优化日报";
+  };
+  // ★ 工具自举：模型报的缺口 → 让优化模型造 → 人工点"装"
+  const bt = bubble.querySelector("#btnTools");
+  if (bt) bt.onclick = async () => {
+    bt.disabled = true; bt.textContent = "读缺口…";
+    try {
+      const g = await (await fetch("/api/tools/gaps")).json();
+      const gaps = g.gaps || [];
+      if (!gaps.length) {
+        rep.innerHTML = `<div class="report"><div class="rp-h">工具箱（${g.calc_total} 支）</div>
+          <p class="hint">没有待造的工具 —— 模型这次没报缺口。</p></div>` + rep.innerHTML;
+      } else {
+        rep.innerHTML = `<div class="report"><div class="rp-h">工具缺口 ${gaps.length} 个
+          （工具箱现有 ${g.calc_total} 支）</div>
+          <ol>${gaps.map((x, i) => `<li><b>${esc(x.name)}</b>
+            <span class="rw">公式：${esc(x.formula || "—")}</span>
+            <span class="rw">为什么要：${esc(x.why || "—")}</span>
+            <button class="ghost" data-gi="${i}" style="margin-top:4px">让优化模型造</button>
+            </li>`).join("")}</ol></div>` + rep.innerHTML;
+        rep.querySelectorAll("[data-gi]").forEach(b => {
+          b.onclick = async () => {
+            const gap = gaps[+b.dataset.gi];
+            b.disabled = true; b.textContent = "造 + 验（约 20 秒）…";
+            try {
+              const r = await (await fetch("/api/tools/draft", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ gap })
+              })).json();
+              if (!r.ok) {
+                b.textContent = "没通过验证";
+                rep.insertAdjacentHTML("afterbegin", `<div class="warnbox">
+                  <b>${esc(gap.name)} 没造成功</b><br>${esc(r.error || "未知")}
+                  ${r.conflict ? "<br>（两把尺子对不上，需你自己代一遍公式判）" : ""}</div>`);
+                return;
+              }
+              b.textContent = "验证通过 —— 点这里装进工具箱";
+              b.onclick = async () => {
+                const ir = await (await fetch("/api/tools/install", {
+                  method: "POST", headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ name: gap.name, code: r.code })
+                })).json();
+                b.textContent = ir.ok ? `已装（工具箱 ${ir.calc_total} 支）` : "装失败";
+              };
+              rep.insertAdjacentHTML("afterbegin", `<div class="report">
+                <div class="rp-h">${esc(gap.name)} 已生成并通过验证</div>
+                <pre>${esc(r.code || "")}</pre>
+                <p class="hint">${esc((r.cases || []).map(c =>
+                  `黄金值 ${JSON.stringify(c.case.args)} → ${c.got}（期望 ${c.case.expect}）`
+                ).join("；") || r.warning || "")}</p></div>`);
+            } catch (e) { b.textContent = "出错"; }
+          };
+        });
+      }
+    } catch (e) { rep.innerHTML = `<p class="hint">读缺口失败：${esc(String(e.message || e))}</p>`; }
+    bt.disabled = false; bt.textContent = "工具缺口";
   };
   const box = bubble.querySelector(".sup");
   if (box) {
@@ -1242,15 +1325,43 @@ async function apiDiscuss(message, qa, round, model) {
   return await r.json();
 }
 
-async function finishApi(req, slots, bubble, model) {
+async function finishApi(req, slots, bubble, model, round) {
   LAST_REQ = req; LAST_SLOTS = slots || {}; LAST_MODEL = model || "";
-  const tk = ticker("模型正在写文档（约 10~30 秒），写完会做引用校验");
+  round = round || 1;
+  const tk = ticker(round > 1
+    ? `第 ${round} 轮：把刚定下的写进终稿（约 10~30 秒）`
+    : "模型正在写文档（约 10~30 秒），写完会做引用校验");
   bubble.innerHTML = ""; bubble.appendChild(tk);
   try {
-    const d = await apiAsk(req, slots, model || "");
+    const d = await apiAsk(req, slots, model || "", round);
     tk.stop();
     if (d.kind === "ask") {
-      bubble.innerHTML = `<p>还差几个参数。</p>` + askHtml(d.questions);
+      // ★ 出稿闸门：文档里还有"待你拍板" → 不当成品交付，转成追问。
+      //   用户原话：「按理来说要沟通确认好了之后，直接产出结构化文件交给执行模型」。
+      const why = d.reason || "还差几个参数。";
+      const draftNote = d.draft
+        ? `<p class="hint">草稿已生成（${d.draft.split("\n").length} 行），但还不到能交给执行模型的程度。
+             答完下面这些就定稿。</p>
+           <details class="think"><summary>先看草稿</summary>
+             <pre>${esc(d.draft.slice(0, 4000))}</pre></details>`
+        : "";
+      bubble.innerHTML = stagesHtml(d) + `<p><b>${why}</b></p>` + draftNote
+        + askHtml(d.questions, { dynamic: true });
+      bubble.querySelector("#askOk").onclick = async () => {
+        const add = {};
+        (d.questions || []).forEach(q => {
+          const picked = bubble.querySelector('input[name="' + q.k + '"]:checked');
+          add[q.k] = picked ? picked.value : "按你的建议定，并标 [我定] + 给依据";
+        });
+        bubble.querySelector(".ask").remove();
+        await finishApi(req, Object.assign({}, slots, add), bubble, model, round + 1);
+      };
+      bubble.querySelector("#askSkip").onclick = async () => {
+        // 明确跳过 = 授权 AI 自己定（否则会无限追问）
+        bubble.querySelector(".ask").remove();
+        await finishApi(req, Object.assign({}, slots, { _authorize: "1" }),
+                        bubble, model, round + 1);
+      };
       return;
     }
     showDoc(d, bubble);

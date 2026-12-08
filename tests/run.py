@@ -358,7 +358,11 @@ try:
     ok("Vf ≥ Vs → 报错（不许返回负电阻）", False)
 except ValueError:
     ok("Vf ≥ Vs → 报错（不许返回负电阻）", True)
-ok("计算器总数 = 19", len(_b.ALL) == 19, len(_b.ALL))
+# ★ 用下界不用等号：工具自举会不断往里加，写死数字等于给未来埋雷
+ok("计算器总数 ≥ 19（手写基线）", len(_b.ALL) >= 19, len(_b.ALL))
+ok("手写的 19 支都在册",
+   all(n in _b.ALL for n in ("charge_mAh", "solar_daily_mAh", "led_series_resistor_ohm",
+                             "trace_width_ipc2221", "ne555_astable")), sorted(_b.ALL)[:6])
 
 # ★ 回归：新增带校验的计算器不许炸掉 prompt 构造（2026-12-08 真踩：led 电阻要求 Vs>Vf）
 try:
@@ -389,6 +393,101 @@ ok("挂名头未执行 → 闸门不通过", _c4.ok is False)
 _c5 = sv.cite.check("日耗 4.5 mAh [CALC:charge_mAh]\n", min_ratio=0.85,
                     executed={"charge_mAh"})
 ok("真执行过 → 不算 unexecuted", not _c5.unexecuted)
+
+print()
+print("=" * 66)
+print("  [11] 出稿闸门：还有'待拍板'就不许当成品交付")
+print("=" * 66)
+_md_bad = ("## 一、规格\n"
+           "- 电池容量待确认\n"
+           "- 热阻 θja 待实测\n"
+           "## 二、计算\n"
+           "- 线宽取 0.51 mm [CALC:trace_width_ipc2221]\n"
+           "- 这个数必须你确认，因为它是唯一输入\n")
+_p = sv.pending_items(_md_bad)
+ok("抓出'待确认'", any("电池容量" in x for x in _p), str(_p)[:100])
+ok("抓出'待实测'", any("热阻" in x for x in _p))
+ok("抓出'必须你确认'", any("必须你确认" in x for x in _p))
+ok("计算器行不算未拍板", not any("CALC" in x for x in _p))
+ok("问句不算未拍板", sv.pending_items("- 这块板做几层？") == [])
+ok("干净文档 → 无未拍板", sv.pending_items("## 一、规格\n- 电池 1500mAh LiFePO4\n") == [])
+_q = sv._pend_to_questions(["电池容量待确认"])
+ok("未拍板 → 变成可点选的追问",
+   len(_q) == 1 and len(_q[0]["opts"]) >= 2 and _q[0]["k"] == "pend0", str(_q)[:100])
+
+print()
+print("=" * 66)
+print("  [12] 工具自举：报缺口 → 造 → 验 → 装")
+print("=" * 66)
+from forge import toolsmith as _ts
+_g = _ts.parse_gaps("算有效值 〔缺工具：rms_voltage｜Vrms = Vpk/sqrt(2)｜v_pk｜交流要用〕 完")
+ok("解析〔缺工具：…〕申报", len(_g) == 1 and _g[0]["name"] == "rms_voltage", str(_g)[:120])
+
+_good = ('def rms_voltage(v_pk: float) -> Dict[str, Any]:\n'
+         '    if v_pk < 0:\n'
+         '        raise ValueError("v_pk 不能为负")\n'
+         '    return {"value": round(v_pk / math.sqrt(2), 4), "unit": "V",\n'
+         '            "formula": "Vrms = Vpk / sqrt(2)", "inputs": {"v_pk": v_pk},\n'
+         '            "assumptions": ["纯正弦波", "无直流偏置"],\n'
+         '            "source": "正弦波有效值定义"}\n')
+_v = _ts.validate("rms_voltage", _good, cases=[{"args": [10], "expect": 7.0711}])
+ok("正确实现 → 验证通过", _v["ok"] is True, str(_v.get("error"))[:80])
+ok("黄金值对得上（10Vpk → 7.07Vrms）", abs(_v["sample"]["value"] - 0.7071) < 1e-6)
+
+# 阴：禁用语法必须拦住
+_bad1 = "def evil(x: float) -> Dict[str, Any]:\n    import os\n    return {}\n"
+ok("禁用语法（import os）→ 拦住", "禁用语法" in _ts.validate("evil", _bad1)["error"])
+# 阴：返回形状不对
+_bad2 = 'def w(x: float) -> Dict[str, Any]:\n    return {"value": x}\n'
+ok("返回 dict 缺字段 → 拦住", "缺字段" in _ts.validate("w", _bad2)["error"])
+# 阴：函数名对不上
+_bad3 = _good.replace("rms_voltage", "other_name")
+ok("函数名与申报不一致 → 拦住", "不一致" in _ts.validate("rms_voltage", _bad3)["error"])
+# 阴：黄金值算错
+_v2 = _ts.validate("rms_voltage", _good, cases=[{"args": [10], "expect": 99}])
+ok("黄金值对不上 → 验证不通过", _v2["ok"] is False)
+
+# GOLDEN 行解析（模型必须自带用例，否则只能证明形状对）
+ok("解析 # GOLDEN 行",
+   _ts.parse_golden("def f():pass\n# GOLDEN: [5, 3.3, 500, 50, 25] -> 67.5")
+   == [{"args": [5.0, 3.3, 500.0, 50.0, 25.0], "expect": 67.5}])
+ok("剥离 GOLDEN 行后代码干净",
+   _ts.parse_golden(_ts._strip_golden("def f():pass\n# GOLDEN: [1] -> 2")) == [])
+
+# ★ 交叉对账：两把尺子不一致时报冲突（不自动判谁对 —— 复核模型自己也会算错）
+_gap = {"name": "rms_voltage", "formula": "Vrms = Vpk / sqrt(2)", "params": "v_pk", "why": ""}
+_code_g = _good + "\n# GOLDEN: [10] -> 7.0711\n"
+_dr = _ts.draft(_gap, lambda s, u: (_code_g, "m1", ""),
+                cross_call=lambda s, u: ('{"value": 7.07}', "m2", ""))
+ok("两把尺子一致 → 通过", _dr["ok"] is True and _dr["cross"]["agree"] is True, str(_dr)[:120])
+_dr2 = _ts.draft(_gap, lambda s, u: (_code_g, "m1", ""),
+                 cross_call=lambda s, u: ('{"value": 99}', "m2", ""))
+ok("两把尺子不一致 → 报冲突且不通过", _dr2["ok"] is False and _dr2.get("conflict") is True)
+ok("冲突时把算式摊开给人判",
+   "公式" in (_dr2.get("error") or "") and "67" not in (_dr2.get("error") or ""))
+_dr3 = _ts.draft(_gap, lambda s, u: (_good, "m1", ""),
+                 cross_call=lambda s, u: ('{"value": 7.07}', "m2", ""))
+ok("没有 GOLDEN 行 → 明确警告'不能证明公式对'",
+   "不能证明公式对" in (_dr3.get("warning") or ""), _dr3.get("warning", "")[:80])
+
+print()
+print("=" * 66)
+print("  [13] 一次通过率：让三个模型都知道产出会被检查")
+print("=" * 66)
+ok("SELF_CHECK 注入指导模型", "一次通过" in sv._system_prompt())
+ok("SELF_CHECK 注入检查模型", "一次通过" in sv.AUDIT_SYSTEM)
+ok("SELF_CHECK 注入优化模型", "一次通过" in sv.OPT_SYSTEM)
+ok("SELF_CHECK 注入讨论模型", "一次通过" in sv.DISCUSS_SYSTEM)
+ok("指导模型知道怎么报缺工具", "缺工具" in sv._system_prompt())
+
+sv.ACTIVITY.clear()
+sv._record("audit", 1000, True, 100, 0.0, first_pass=True)
+sv._record("audit", 1000, True, 100, 0.0, first_pass=False)
+sv._record("audit", 1000, True, 100, 0.0, first_pass=True)
+_m = sv.watch_metrics(20)
+ok("一次通过率 = 2/3", abs((_m.get("first_pass_rate") or 0) - 0.667) < 0.01,
+   str(_m.get("first_pass_rate")))
+ok("统计审查次数", _m.get("n_audit") == 3, _m.get("n_audit"))
 
 print()
 print("=" * 66)

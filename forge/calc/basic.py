@@ -297,3 +297,12 @@ ALL = {
     "current_ma": current_ma,
     "temperature_rise_c": temperature_rise_c,
 }
+
+# ★ 工具自举：把优化模型生成、经人批准的计算器并进来。
+#   放在最后一行，保证 auto-gen 的条目不会覆盖手写条目（同名时手写优先）。
+try:
+    from . import extra as _extra
+    for _k, _v in (_extra.ALL or {}).items():
+        ALL.setdefault(_k, _v)
+except Exception:                                         # noqa: BLE001
+    pass
