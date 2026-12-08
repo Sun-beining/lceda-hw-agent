@@ -117,6 +117,165 @@ def battery_runtime_h(capacity_mah: float, avg_current_ma: float,
                 "通用电池应用口径")
 
 
+def charge_mAh(current_ma: float, seconds: float) -> Dict[str, Any]:
+    """单次动作消耗的电荷量：Q(mAh) = I(mA) × t(s) / 3600。
+
+    ★ 2026-12-08 新增：指导模型在算"每次点亮耗多少电"时找不到这支，
+      只能自己写 `150mA × 30s ÷ 3600 = 1.25 mAh` —— 这就是心算。
+      它当场提出"请后端加一个 charge_mAh"，按分工这属于"缺工具"，补上。
+    """
+    if seconds < 0:
+        raise ValueError("seconds 不能为负")
+    q = current_ma * seconds / 3600.0
+    return _ret(q, "mAh", "Q(mAh) = I(mA) × t(s) / 3600",
+                {"current_ma": current_ma, "seconds": seconds},
+                ["电流在整段时间内恒定（PWM 调光要按占空比折算成等效电流）",
+                 "不含电池内阻造成的额外损耗"],
+                "电荷量定义 Q = I·t（SI 换算：1 mAh = 3.6 C）")
+
+
+def duty_charge_mAh(current_ma: float, seconds_on: float, times_per_day: float,
+                    standby_ua: float = 0.0) -> Dict[str, Any]:
+    """每天总耗电（含待机）：点亮 + 24h 待机，一次算清。"""
+    if times_per_day < 0 or seconds_on < 0:
+        raise ValueError("times_per_day / seconds_on 不能为负")
+    active = current_ma * seconds_on * times_per_day / 3600.0
+    standby = standby_ua / 1000.0 * 24.0
+    return _ret(active + standby, "mAh/天",
+                "Q_day = I_on × t_on × N / 3600 + I_standby(µA)/1000 × 24",
+                {"current_ma": current_ma, "seconds_on": seconds_on,
+                 "times_per_day": times_per_day, "standby_ua": standby_ua},
+                ["待机电流按 24h 全时计入（低功耗设计里这项常常比点亮还大）",
+                 "未计电池自放电（锂电约 2~3%/月）"],
+                "电荷量定义 + 占空比折算")
+
+
+def solar_daily_mAh(panel_w: float, peak_sun_h: float, efficiency: float,
+                    v_batt: float) -> Dict[str, Any]:
+    """太阳能板日均充进电池的电荷量：Q = P × h × η / V。"""
+    if v_batt <= 0:
+        raise ValueError("v_batt 必须 > 0")
+    wh = panel_w * peak_sun_h * max(min(efficiency, 1.0), 0.01)
+    return _ret(wh / v_batt * 1000.0, "mAh/天",
+                "Q(mAh) = P(W) × h_peak × η / V_batt × 1000",
+                {"panel_w": panel_w, "peak_sun_h": peak_sun_h,
+                 "efficiency": efficiency, "v_batt": v_batt},
+                ["peak_sun_h 是「等效峰值日照小时」，不是天亮时长（华东约 3~4h）",
+                 "η 含光伏板温升、积灰、角度损失与充电 IC 效率，户外取 0.3~0.5",
+                 "阴雨天按 10~20% 折算，做容量设计要按最差连续阴雨天校核"],
+                "光伏系统能量平衡 P·h·η（通用口径）")
+
+
+def battery_capacity_mAh(daily_mAh: float, autonomy_days: float,
+                         dod: float = 0.8, derate: float = 0.8) -> Dict[str, Any]:
+    """按"要撑几天"反推电池容量：C = Q_day × N / (DoD × 老化折减)。"""
+    if dod <= 0 or derate <= 0:
+        raise ValueError("dod / derate 必须 > 0")
+    return _ret(daily_mAh * autonomy_days / (dod * derate), "mAh",
+                "C(mAh) = Q_day × N_autonomy / (DoD × 老化折减)",
+                {"daily_mAh": daily_mAh, "autonomy_days": autonomy_days,
+                 "dod": dod, "derate": derate},
+                ["DoD 是允许放电深度：锂电 0.8，LiFePO4 可到 0.9，铅酸只取 0.5",
+                 "老化折减 0.8 表示 3 年后容量只剩 80%（锂电 300~500 次循环后的典型值）",
+                 "低温会进一步降低可用容量（-20℃ 时锂电约剩 70%）"],
+                "能量平衡 + 放电深度（电池应用通用口径）")
+
+
+def power_w(v_volt: float, i_ma: float) -> Dict[str, Any]:
+    """功率：P(W) = V × I(mA) / 1000。
+
+    ★ 2026-12-08 新增：指导模型算"5V/100mA 板峰值功率"时点名要这支。
+      这种一步乘法看着"心算不会错"，但一旦换成 0.55W / 3.7V 反推电流就会错。
+    """
+    return _ret(v_volt * i_ma / 1000.0, "W", "P(W) = V × I(mA) / 1000",
+                {"v_volt": v_volt, "i_ma": i_ma},
+                ["按直流稳态计算，不含开关瞬间的浪涌",
+                 "交流/脉冲场景要另算有效值或峰值"],
+                "电功率定义 P = U·I")
+
+
+def cycle_count(times_per_day: float, years: float) -> Dict[str, Any]:
+    """寿命期内的充放/动作次数：N = 每天次数 × 365 × 年数。"""
+    if times_per_day < 0 or years < 0:
+        raise ValueError("次数与年数不能为负")
+    return _ret(times_per_day * 365.0 * years, "次", "N = n_per_day × 365 × 年数",
+                {"times_per_day": times_per_day, "years": years},
+                ["按 365 天/年，不含闰年", "浅充放（微循环）与深循环对寿命的伤害不同，"
+                 "本式只数次数，不判寿命是否够 —— 那要对照电池 datasheet 的循环寿命曲线"],
+                "计数定义（寿命校核的第一步）")
+
+
+def charge_current_ma(capacity_mah: float, c_rate: float = 0.5) -> Dict[str, Any]:
+    """按 C 倍率定充电电流：I(mA) = C(mAh) × C-rate。"""
+    if capacity_mah <= 0 or c_rate <= 0:
+        raise ValueError("capacity_mah / c_rate 必须 > 0")
+    return _ret(capacity_mah * c_rate, "mA", "I(mA) = C(mAh) × C_rate",
+                {"capacity_mah": capacity_mah, "c_rate": c_rate},
+                ["锂电常规 0.5C，快充 1C 需 datasheet 允许",
+                 "太阳能板电流有限时，实际充电电流受板子输出限制，不等于设定值",
+                 "线性充电 IC 的功耗 = (Vin - Vbat) × I，压差大时必须降流防过热"],
+                "电池 C 倍率定义（通用口径）")
+
+
+def rc_time_constant_ms(r_ohm: float, c_uf: float) -> Dict[str, Any]:
+    """RC 时间常数：τ(ms) = R(Ω) × C(µF) / 1000。"""
+    if r_ohm < 0 or c_uf < 0:
+        raise ValueError("R / C 不能为负")
+    return _ret(r_ohm * c_uf / 1000.0, "ms", "τ(ms) = R(Ω) × C(µF) / 1000",
+                {"r_ohm": r_ohm, "c_uf": c_uf},
+                ["τ 是到 63.2% 的时间；工程上按 3~5τ 视作稳定",
+                 "光敏电阻分压的抗干扰靠 τ 滤掉车灯/闪电，但 τ 太大会让开关灯延迟明显"],
+                "RC 一阶电路 τ = RC")
+
+
+def led_series_resistor_ohm(v_supply: float, v_f: float, i_ma: float) -> Dict[str, Any]:
+    """LED 限流电阻：R(Ω) = (Vs - Vf) / I。"""
+    if i_ma <= 0:
+        raise ValueError("i_ma 必须 > 0")
+    if v_supply <= v_f:
+        raise ValueError("v_supply 必须大于 v_f，否则点不亮（需要升压或改串并联）")
+    r = (v_supply - v_f) / (i_ma / 1000.0)
+    p = (v_supply - v_f) * i_ma / 1000.0
+    return _ret(r, "Ω", "R = (Vs - Vf) / I；P_R = (Vs - Vf) × I",
+                {"v_supply": v_supply, "v_f": v_f, "i_ma": i_ma,
+                 "建议电阻额定功率_w": round(p * 2, 3)},
+                ["Vf 随温度下降（约 -2mV/℃），恒压驱动时电流会随温升增大",
+                 "电池供电时 Vs 从 4.2V 掉到 3.3V，恒压限流会让亮度大幅变化 —— "
+                 "要求亮度稳定就得用恒流驱动",
+                 "电阻额定功率按算出的 2 倍选，避免发热烫手"],
+                "欧姆定律 + LED 正向压降（通用口径）")
+
+
+def current_ma(power_w: float, voltage_v: float) -> Dict[str, Any]:
+    """由功率反推电流：I(mA) = P(W) / V × 1000。
+
+    ★ 2026-12-08 新增：模型想算"0.44W LED 在 3.2V 下多少 mA"，
+      点名要 current_ma，当时没有 → 只能心算。I=P/V 是最常被用错的一个式子
+      （拿电池标称电压算 LED 侧电流，忽略升压/降压效率）。
+    """
+    if voltage_v <= 0:
+        raise ValueError("voltage_v 必须 > 0")
+    return _ret(power_w / voltage_v * 1000.0, "mA", "I(mA) = P(W) / V × 1000",
+                {"power_w": power_w, "voltage_v": voltage_v},
+                ["按直流稳态、效率 100% 计算",
+                 "过 DC-DC 时要除以效率：电池侧电流 = 负载侧 / η（η 常取 0.8~0.9）",
+                 "LED 这类非线性负载要用实际工作点电压，不是电源电压"],
+                "电功率定义 P = U·I")
+
+
+def temperature_rise_c(power_w: float, theta_ja_c_per_w: float) -> Dict[str, Any]:
+    """结温/壳温升：ΔT(℃) = P(W) × θja(℃/W)。"""
+    if theta_ja_c_per_w < 0:
+        raise ValueError("theta_ja 不能为负")
+    return _ret(power_w * theta_ja_c_per_w, "℃",
+                "ΔT = P × θja；Tj = Ta + ΔT",
+                {"power_w": power_w, "theta_ja_c_per_w": theta_ja_c_per_w},
+                ["θja 依赖封装、焊盘铺铜面积、风冷条件 —— 同一颗芯片在不同板子上能差一倍",
+                 "无风冷密闭外壳要按 datasheet 的最差条件取，别取典型值",
+                 "算出的 Tj 必须留 20℃ 裕量（电解电容寿命按每降 10℃ 翻倍估算）"],
+                "热欧姆定律 ΔT = P·θ（JEDEC 热阻定义）")
+
+
 ALL = {
     "trace_width_ipc2221": trace_width_ipc2221,
     "microstrip_z0": microstrip_z0,
@@ -126,4 +285,15 @@ ALL = {
     "i2c_rise_time_ns": i2c_rise_time_ns,
     "ne555_astable": ne555_astable,
     "battery_runtime_h": battery_runtime_h,
+    "charge_mAh": charge_mAh,
+    "duty_charge_mAh": duty_charge_mAh,
+    "solar_daily_mAh": solar_daily_mAh,
+    "battery_capacity_mAh": battery_capacity_mAh,
+    "power_w": power_w,
+    "cycle_count": cycle_count,
+    "charge_current_ma": charge_current_ma,
+    "rc_time_constant_ms": rc_time_constant_ms,
+    "led_series_resistor_ohm": led_series_resistor_ohm,
+    "current_ma": current_ma,
+    "temperature_rise_c": temperature_rise_c,
 }

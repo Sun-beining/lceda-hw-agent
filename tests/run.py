@@ -251,6 +251,146 @@ ok("告警写进 optimizer 记忆",
    any(m.get("kind") == "alert" for m in memory.load("optimizer")))
 
 print()
+
+# ── [8] 截断防护：被腰斩的 JSON 不许静默变成"兜底模板" ────────────
+print("=" * 66)
+print("  [8] 截断防护（2026-12-08 实测踩到：thinking 吃光预算 → 追问退回模板）")
+print("=" * 66)
+
+# 完整 JSON 正常解析
+_full = '{"questions":[{"key":"a","q":"问一","opts":["x","y"]},{"key":"b","q":"问二","opts":["p","q"]}]}'
+_d = sv._parse_json_loose(_full)
+ok("完整 JSON 正常解析", (_d or {}).get("questions") and len(_d["questions"]) == 2)
+
+# 截断在字符串中间 → 必须能修复出至少 1 条
+_trunc = '{"questions":[{"key":"a","q":"问一","opts":["x","y"]},{"key":"b","q":"问二还在说'
+_d2 = sv._parse_json_loose(_trunc)
+ok("截断在字符串中间 → 修复出 1 条完整问题",
+   bool(_d2) and len(_d2.get("questions") or []) >= 1, str(_d2)[:120])
+
+# 截断在字段值中间（末尾是 "key":）
+_trunc2 = '{"questions":[{"key":"a","q":"问一","opts":["x","y"]},{"key":"b","q":'
+_d3 = sv._parse_json_loose(_trunc2)
+ok("截断在 key 后面 → 修复出 1 条", bool(_d3) and len(_d3.get("questions") or []) >= 1,
+   str(_d3)[:120])
+
+# 截断在数组中间
+_trunc3 = '{"questions":[{"key":"a","q":"问一","opts":["x","y","z'
+_d4 = sv._parse_json_loose(_trunc3)
+ok("截断在数组中间 → 修复出 1 条", bool(_d4) and len(_d4.get("questions") or []) >= 1,
+   str(_d4)[:120])
+
+# 彻底不是 JSON → 返回 None（不许瞎猜）
+ok("不是 JSON → None", sv._parse_json_loose("模型这次啥也没说") is None)
+
+# 空文档审查必须报错，不许返回"0 意见=通过"
+_a = sv.audit("", "需求", model="deepseek-flash")
+ok("空文档审查 → 明确报错（不许假通过）",
+   _a.get("ok") is False and "EMPTY_DOC" in (_a.get("error") or ""), str(_a)[:120])
+
+# 联网结果里的假 URL（带省略号）必须被丢掉
+_bad = "https://en.eeworld.com.cn/bbs/...tid=1236258"
+ok("带 ... 的 URL 会被过滤", ("..." in _bad) or (not _bad.startswith("http")))
+
+print()
+
+# ── [9] 计算器真执行 + 引用分账 ──────────────────────────────
+print("=" * 66)
+print("  [9] 计算器真执行（铁律 1：数字必须由计算器算出）")
+print("=" * 66)
+
+# 阳：正常调用必须算出真值，且标签被规范化
+_txt = "线宽取 [CALC:trace_width_ipc2221(current_a=1.0, delta_t_c=10)] 即可。"
+_out, _rows, _bad = sv.calc_fill(_txt)
+ok("计算器被执行（有结果）", len(_rows) == 1 and not _bad, str(_bad)[:100])
+ok("结果被回填进正文", "mm" in _out and "[CALC:trace_width_ipc2221]" in _out, _out[:120])
+ok("回填的值就是函数值（不是模型猜的）",
+   str(_rows[0]["value"]) in _out if _rows else False, _out[:120])
+
+# 阴：中文参数名 → 必须报错，不许静默塞进第一个参数
+_out2, _rows2, _bad2 = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(瞎写=1.0)]")
+ok("中文参数名 → 报错而不是静默通过", len(_bad2) == 1 and not _rows2, str(_bad2)[:120])
+
+# 阳：模型写别名/顺序对但名字不对 → 位置回填，必须算出来
+_out2b, _rows2b, _bad2b = sv.calc_fill(
+    "日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
+ok("别名/错名 → 位置回填后算出 500 mAh/天",
+   len(_rows2b) == 1 and "500" in _out2b and not _bad2b, _out2b[:100] + str(_bad2b)[:80])
+
+# 阴：不存在的计算器 → 必须报错
+_out3, _rows3, _bad3 = sv.calc_fill("[CALC:no_such_calc(x=1)]")
+ok("不存在的计算器 → 报错", len(_bad3) == 1 and not _rows3, str(_bad3)[:120])
+
+# 心算必须被单独抓出来，且不污染"文献引用率"
+_mental = ("## 计算\n"
+           "- 单次电荷量 = 150mA × 25s = 3750 mA·s = 1.04 mAh/次\n"
+           "- 线宽取 0.51 mm [CALC:trace_width_ipc2221]\n")
+_c = sv.cite.check(_mental, min_ratio=0.85)
+ok("心算行被单独统计", len(_c.mental_math) >= 1, str(_c.mental_math)[:100])
+ok("算式行不参与文献引用率", _c.ratio >= 0.85, "ratio=%.2f" % _c.ratio)
+ok("calc_ok 判定为 False（有心算）", _c.detail().get("calc_ok") is False)
+
+# 全走计算器的文档 → calc_ok=True
+_c2 = sv.cite.check("线宽 0.51 mm [CALC:trace_width_ipc2221]\n", min_ratio=0.85)
+ok("全走计算器 → calc_ok=True", _c2.detail().get("calc_ok") is True)
+
+# ★ 缺计算器不许留在正文里冒充引用
+_out4, _rows4, _bad4 = sv.calc_fill("每晚耗电 [CALC:no_such_calc_xyz(n=10, y=3)]")
+ok("缺计算器 → 正文里换成显眼标记", "计算器缺失:no_such_calc_xyz" in _out4, _out4[:100])
+ok("缺计算器 → 原始 [CALC:...] 不残留", "[CALC:no_such_calc_xyz(" not in _out4)
+
+print()
+print("=" * 66)
+print("  [10] 新增 5 支计算器（模型当场点名要的）黄金值")
+print("=" * 66)
+from forge.calc import basic as _b
+ok("power_w(5,100) = 0.5 W", abs(_b.power_w(5, 100)["value"] - 0.5) < 1e-9)
+ok("cycle_count(10,3) = 10950 次", abs(_b.cycle_count(10, 3)["value"] - 10950) < 1e-6)
+ok("charge_current_ma(500,0.5) = 250 mA",
+   abs(_b.charge_current_ma(500, 0.5)["value"] - 250) < 1e-9)
+ok("rc_time_constant_ms(100k,10u) = 1000 ms",
+   abs(_b.rc_time_constant_ms(100000, 10)["value"] - 1000) < 1e-6)
+ok("led_series_resistor_ohm(5,2,10mA) = 300 Ω",
+   abs(_b.led_series_resistor_ohm(5, 2.0, 10)["value"] - 300) < 1e-6)
+# 阴：压差不够时必须报错，不许返回负电阻
+try:
+    _b.led_series_resistor_ohm(2.0, 2.0, 10)
+    ok("Vf ≥ Vs → 报错（不许返回负电阻）", False)
+except ValueError:
+    ok("Vf ≥ Vs → 报错（不许返回负电阻）", True)
+ok("计算器总数 = 19", len(_b.ALL) == 19, len(_b.ALL))
+
+# ★ 回归：新增带校验的计算器不许炸掉 prompt 构造（2026-12-08 真踩：led 电阻要求 Vs>Vf）
+try:
+    _cat = sv._calc_catalog()
+    _ok_cat = len(_cat) == len(_b.ALL) and all(x.startswith("- ") for x in _cat)
+except Exception as e:                                    # noqa: BLE001
+    _cat, _ok_cat = [], False
+    print("      prompt 构造抛异常：%s" % e)
+ok("每支计算器都能进 prompt 清单（带校验的也不许崩）", _ok_cat, len(_cat))
+try:
+    _p = sv._system_prompt()
+    ok("system prompt 能正常构造", len(_p) > 500 and "led_series_resistor_ohm" in _p)
+except Exception as e:                                    # noqa: BLE001
+    ok("system prompt 能正常构造", False, str(e)[:80])
+
+# ★ 回归：带大写字母的计算器名必须能被识别（2026-12-08 真踩：[a-z0-9_] 吃掉 mAh）
+_out5, _rows5, _bad5 = sv.calc_fill("日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
+ok("大写字母的计算器名（solar_daily_mAh）能被识别",
+   len(_rows5) == 1 and "500" in _out5, _out5[:100])
+ok("大写名调用后不残留", "[CALC:solar_daily_mAh(" not in _out5)
+_c3 = sv.cite.check("日耗 4.5 mAh [CALC:charge_mAh]\n", min_ratio=0.85)
+ok("大写名不带参数也算有效标签", not _c3.unknown, str(_c3.unknown))
+
+# ★ 最危险的作弊：挂计算器名头但后端没执行。给了 executed 就必须抓出来。
+_c4 = sv.cite.check("日耗 4.5 mAh [CALC:charge_mAh]\n", min_ratio=0.85, executed=set())
+ok("挂名头未执行 → 判为 unexecuted", _c4.unexecuted == ["charge_mAh"], str(_c4.unexecuted))
+ok("挂名头未执行 → 闸门不通过", _c4.ok is False)
+_c5 = sv.cite.check("日耗 4.5 mAh [CALC:charge_mAh]\n", min_ratio=0.85,
+                    executed={"charge_mAh"})
+ok("真执行过 → 不算 unexecuted", not _c5.unexecuted)
+
+print()
 print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)

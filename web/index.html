@@ -60,6 +60,11 @@
   .bubble p{margin:0 0 6px}
   .bubble p:last-child{margin:0}
   .bubble .hint{color:var(--muted);font-size:12.5px}
+  /* 兜底/降级告警：必须显眼，不能让人误以为是模型产出 */
+  .warnbox{margin:8px 0 10px;padding:9px 11px;border-radius:8px;
+    background:#fff6e6;border:1px solid #f0c583;color:#8a5a00;
+    font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+  .warnbox b{color:#a4470b}
 
   .chips{display:flex;flex-wrap:wrap;gap:8px;padding:0 16px 10px}
   .chip{border:1px solid var(--line-strong);background:#fff;color:var(--ink-2);border-radius:999px;
@@ -919,15 +924,38 @@ function stagesHtml(d) {
   const ext = (c.external || []).length;
   const badge = c.ok === true ? `<span class="ok">引用 ${Math.round((c.ratio || 0) * 100)}% · ${ (c.tags||[]).length } 个来源${ext ? "（含 " + ext + " 条外部）" : ""}</span>`
     : c.ok === false ? `<span class="no">引用不足 ${Math.round((c.ratio || 0) * 100)}%</span>` : `<span class="no">未校验</span>`;
+  // ★ 计算器徽章：让人一眼看出"数字是算的，还是模型编的"
+  const calc = d.calc || {};
+  const nCalc = (calc.executed || []).length;
+  const nBad = (calc.failed || []).length;
+  const nMental = c.calc_lines || 0;
+  const calcBadge = nCalc
+    ? `<span class="ok">计算器执行 ${nCalc} 次</span>`
+    : (nMental ? `<span class="no">未调用计算器</span>` : "");
+  const mentalBadge = (nMental && !c.calc_ok)
+    ? `<span class="no">${nMental} 行算式未走计算器</span>` : "";
+  const nUnexec = (c.unexecuted || []).length;
+  const unexecBadge = nUnexec
+    ? `<span class="no">${nUnexec} 处挂了计算器名头但未执行</span>` : "";
+  const badBadge = nBad
+    ? `<span class="no">${nBad} 次调用失败（缺计算器？）</span>` : "";
   const dyn = d.dynamic === true ? '<span class="ok">模型生成的追问</span>'
     : d.dynamic === false ? '<span class="no">兜底清单</span>' : "";
   const u = d.usage || {};
   const cost = (u.cost_cny != null) ? "¥" + Number(u.cost_cny).toFixed(4) : "";
   const tok = u.total_tokens ? (u.total_tokens + " tokens") : "";
   const money = [tok, cost].filter(Boolean).join(" · ");
+  // 计算器明细（可展开）
+  const calcRows = (calc.executed || []).map(r =>
+    `<li><code>${esc(r.calc)}</code> → <b>${esc(String(r.value))} ${esc(r.unit || "")}</b>
+      <span class="muted">（${esc(JSON.stringify(r.inputs || {}))}）</span></li>`).join("");
+  const calcBox = nCalc
+    ? `<details class="think"><summary>计算器真的算了这 ${nCalc} 笔（后端执行，非模型心算）</summary>
+        <ul class="stages">${calcRows}</ul></details>` : "";
   return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${thinkNote}`
-    + (money ? " · " + money : "") + ` · ${badge} ${dyn}</div>
-          <details class="think" ${nThink ? "open" : ""}><summary>执行过程（${(d.stages || []).length} 步${nThink ? "，含推理" : ""}）</summary><ul class="stages">${st}</ul></details>`;
+    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${badBadge} ${dyn}</div>
+          <details class="think" ${nThink ? "open" : ""}><summary>执行过程（${(d.stages || []).length} 步${nThink ? "，含推理" : ""}）</summary><ul class="stages">${st}</ul></details>`
+    + calcBox;
 }
 
 function reportHtml(auditRes, optRes) {
@@ -1079,7 +1107,14 @@ async function generate(req) {
       tk.stop();
       if (d.kind === "ask" && d.questions && d.questions.length) {
         pushHist("forge", "追问 " + d.questions.length + " 条：" + d.questions.map(q => q.q).join("；"));
-        bubble.innerHTML = stagesHtml(d)
+        // ★ fallback 分支也返回 kind="ask"，所以告警必须放在这里 ——
+        //   否则"兜底清单"会被当成"模型理解"给用户看（用户已点破过一次）
+        const warn = d.fallback
+          ? `<div class="warnbox"><b>⚠ 这不是模型生成的追问</b>：模型这次没给出可用结果，
+             下面 ${d.questions.length} 条是内置兜底清单。<br>原因：${esc(d.llm_error || "未知")}
+             <br>你可以直接点"跳过，先出稿"，或换个模型再试。</div>`
+          : "";
+        bubble.innerHTML = stagesHtml(d) + warn
           + `<p><b>${d.questions.length}</b> 个参数会改变结论 —— 先定这些。</p>`
           + askHtml(d.questions, { dynamic: d.dynamic });
         bubble.querySelector("#askOk").onclick = async () => {

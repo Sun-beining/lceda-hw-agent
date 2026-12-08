@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from typing import Any, Dict, List, Optional
 from . import kb, memory
 from .calc import basic as calc
 from .judge import cite, reuse
+from .judge.cite import CALC_CALL_RE
 
 def _env(name: str) -> str:
     """读环境变量；进程里没有就回读 Windows 用户级设置（setx 之后老进程读不到）。"""
@@ -67,7 +69,7 @@ SLOTS = [
      "why": "决定布局分区与器件密度", "gate": ""},
     {"k": "hs", "name": "高速信号", "q": "有没有要控阻抗的高速信号？",
      "opts": ["没有（GPIO/I²C/按键）", "有 USB 2.0", "有其它差分/射频"],
-     "why": "决定是否要叠层 + 阻抗计算（这正是本项目专精的那块）", "gate": "G-S5-02"},
+     "why": "决定是否需要叠层设计与阻抗计算", "gate": "G-S5-02"},
 ]
 
 
@@ -395,18 +397,29 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         cost = ((u.get("prompt_tokens") or 0) * pin + (u.get("completion_tokens") or 0) * pout) / 1e6
         msg = d["choices"][0].get("message") or {}
         content = (msg.get("content") or "").strip()
+        fr = d["choices"][0].get("finish_reason")
+        _rt = ((u.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0
         # ★ 空内容必须当错误处理：否则会静默产出空文档（刚才真踩了）
         if not content:
             alt = (msg.get("reasoning_content") or "").strip()
             if alt:
                 content = alt
             else:
-                fr = d["choices"][0].get("finish_reason")
                 LAST_USAGE.update({"prompt_tokens": u.get("prompt_tokens"),
                                    "completion_tokens": u.get("completion_tokens"),
                                    "total_tokens": u.get("total_tokens"), "model": mid})
-                return "", mid, "EMPTY_CONTENT(finish=%s, completion=%s)" % (
-                    fr, u.get("completion_tokens"))
+                return "", mid, "EMPTY_CONTENT(finish=%s, completion=%s, reasoning=%s)" % (
+                    fr, u.get("completion_tokens"), _rt)
+        # ★★ 截断同样是错误：finish=length 表示话没说完。
+        #   以前只判"空内容"，于是被腰斩的 JSON 静默流到下游 → 解析失败 → 悄悄退回固定模板。
+        #   这是"验证器 bug 伪装成被测缺陷"的又一例，必须当场拦。
+        if fr == "length":
+            LAST_USAGE.update({"prompt_tokens": u.get("prompt_tokens"),
+                               "completion_tokens": u.get("completion_tokens"),
+                               "total_tokens": u.get("total_tokens"),
+                               "cost_cny": round(cost, 6), "model": mid})
+            return "", mid, "TRUNCATED(finish=length, completion=%s, reasoning=%s, content_chars=%d)" % (
+                u.get("completion_tokens"), _rt, len(content))
         LAST_USAGE.update({"prompt_tokens": u.get("prompt_tokens"),
                            "completion_tokens": u.get("completion_tokens"),
                            "total_tokens": u.get("total_tokens"),
@@ -461,57 +474,127 @@ CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 �
 """
 
 
+def _close_json(s: str) -> str:
+    """把被截断的 JSON 补成合法：闭合字符串、丢掉末尾半截字段、补齐括号。"""
+    stack: List[str] = []
+    instr, esc = False, False
+    for ch in s:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\":
+            esc = True
+            continue
+        if ch == '"':
+            instr = not instr
+            continue
+        if instr:
+            continue
+        if ch in "{[":
+            stack.append(ch)
+        elif ch in "}]" and stack:
+            stack.pop()
+    out = s
+    if esc:                        # 末尾孤立的反斜杠
+        out = out[:-1]
+    if instr:                      # 字符串没闭合
+        out += '"'
+    out = out.rstrip()
+    if out.endswith(","):          # {"a":1,  → {"a":1
+        out = out[:-1].rstrip()
+    if out.endswith(":"):          # {"a":   → {"a":null
+        out += "null"
+    for ch in reversed(stack):
+        out += "}" if ch == "{" else "]"
+    return out
+
+
 def _parse_json_loose(text: str) -> Optional[Dict]:
-    """模型有时会包 ```json ... ```，这里容错提取第一个 JSON 对象。"""
-    t = text.strip()
+    """模型有时会包 ```json ... ```，或被 max_tokens 截断，这里容错提取。"""
+    t = (text or "").strip()
     if "```" in t:
         t = re.sub(r"^.*?```(?:json)?", "", t, flags=re.S)
         t = t.split("```")[0]
-    i, j = t.find("{"), t.rfind("}")
-    if i < 0 or j <= i:
+    i = t.find("{")
+    if i < 0:
         return None
-    try:
-        return json.loads(t[i:j + 1])
-    except Exception:                                     # noqa: BLE001
-        return None
+    body = t[i:]
+    # ① 原样（含末尾多余 } 的情况）
+    j = body.rfind("}")
+    if j > 0:
+        try:
+            return json.loads(body[:j + 1])
+        except Exception:                                 # noqa: BLE001
+            pass
+    # ② 截断修复：逐步砍掉末尾不完整元素，再补括号
+    cur = body
+    for _ in range(80):
+        cand = _close_json(cur)
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:                                 # noqa: BLE001
+            pass
+        cut = max(cur.rfind(","), cur.rfind(":"))
+        if cut <= 0:
+            break
+        cur = cur[:cut]
+    return None
 
 
 def clarify(message: str, model: str = "") -> Dict:
-    _reset_calls()
     """**动态追问**：问题由模型读需求后生成，不是固定清单。
 
-    失败时（无 key / JSON 不合法 / 数量不合理）才回退到内置清单，
-    并且在返回里明确标 fallback=True —— 不让"模板"冒充"理解"。
+    失败时（无 key / 截断 / JSON 不合法 / 数量不合理）才回退到内置清单，
+    并且在返回里明确标 fallback=True + 说清**为什么**回退 —— 不让"模板"冒充"理解"。
     """
+    _reset_calls()
     t0 = time.time()
     mem = memory.context("guide", message, limit=5)
     _u = "需求：%s" % message + (("\n\n" + mem) if mem else "")
-    md, used, err = _llm(CLARIFY_SYSTEM, _u, timeout=240, model=model, thinking=True)
-    if err:
-        return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
-                "fallback": True, "llm_error": err, "model": "", "calls": list(CALLS),
-                "elapsed_ms": int((time.time() - t0) * 1000)}
+    MAXQ = 20                                   # 数量不设死上限（用户 2026-12-08 要求），只防跑飞
 
-    d = _parse_json_loose(md)
-    qs = (d or {}).get("questions") or []
-    ok = (isinstance(qs, list) and 2 <= len(qs) <= 8
-          and all(isinstance(q.get("q"), str) and q.get("q") for q in qs)
-          and all(isinstance(q.get("opts"), list) and len(q["opts"]) >= 2 for q in qs))
-    if not ok:
-        # 一次修补：要求只输出 JSON
-        md2, _, err2 = _llm(CLARIFY_SYSTEM + "\n上次输出不是合法 JSON，请只输出 JSON 对象。",
-                            "需求：%s" % message, timeout=240, model=model, thinking=False)
+    def _ok(qs) -> bool:
+        return (isinstance(qs, list) and 2 <= len(qs) <= MAXQ
+                and all(isinstance(q, dict) and isinstance(q.get("q"), str) and q.get("q")
+                        for q in qs)
+                and all(isinstance(q.get("opts"), list) and len(q["opts"]) >= 2 for q in qs))
+
+    # 第 1 次：开思考，预算给足（思考 tokens 也算在 max_tokens 里，给少了正文会被腰斩）
+    md, used, err = _llm(CLARIFY_SYSTEM, _u, timeout=300, model=model,
+                         thinking=True, max_tokens=8192)
+    why = err
+    if not err:
+        d = _parse_json_loose(md)
+        qs = (d or {}).get("questions") or []
+        if _ok(qs):
+            return _emit_clarify(qs, used, t0, message, dynamic=True)
+        why = "JSON 不合法或数量不合理(解析出 %d 条)" % len(qs)
+
+    # 第 2 次：关思考重试 —— 截断/空内容多半是思考吃掉预算，关掉最有效
+    md2, used2, err2 = _llm(
+        CLARIFY_SYSTEM + "\n★ 只输出一个 JSON 对象，不要任何解释文字，不要 markdown 代码块。",
+        "需求：%s" % message, timeout=300, model=model, thinking=False, max_tokens=8192)
+    if not err2:
         d2 = _parse_json_loose(md2)
         qs2 = (d2 or {}).get("questions") or []
-        if isinstance(qs2, list) and 2 <= len(qs2) <= 8:
-            qs, ok = qs2, True
-    if not ok:
-        return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
-                "fallback": True, "llm_error": "JSON 不合法/数量不合理",
-                "model": used, "elapsed_ms": int((time.time() - t0) * 1000)}
+        if _ok(qs2):
+            return _emit_clarify(qs2, used2 or used, t0, message, dynamic=True)
+        why += " ｜ 重试后：解析出 %d 条" % len(qs2)
+    else:
+        why += " ｜ 重试失败：%s" % err2
 
+    return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
+            "fallback": True, "llm_error": why, "model": used,
+            "usage": _total_usage(), "calls": list(CALLS),
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+def _emit_clarify(qs: List[Dict], used: str, t0: float, message: str,
+                  dynamic: bool = True) -> Dict:
     out = []
-    for i, q in enumerate(qs[:8]):
+    for i, q in enumerate(qs[:20]):
         out.append({
             "k": str(q.get("key") or ("q%d" % i)),
             "name": str(q.get("q") or "")[:40],
@@ -652,6 +735,11 @@ def _cross_verify(md: str, issues: List[Dict], model: str) -> Dict[str, Any]:
 def audit(md: str, message: str, model: str = "", cross: bool = True,
           cross_model: str = "") -> Dict:
     """检查模型开工：给指导模型的产出出审查报告。"""
+    if not (md or "").strip():
+        # ★ 空文档审出"0 意见"会被读成"通过"，这是最危险的假阳性，必须当场拦
+        return {"ok": False, "error": "EMPTY_DOC：没有可审的内容（指导模型产出为空）",
+                "model": model, "calls": [], "usage": {},
+                "elapsed_ms": 0}
     if not model:
         model = pick_role_models().get("checker", "")
     _reset_calls()
@@ -659,9 +747,9 @@ def audit(md: str, message: str, model: str = "", cross: bool = True,
     user = ("用户需求：%s\n\n待审文件（markdown）：\n%s" % (message, md[:9000]))
     out, used, err = _llm(AUDIT_SYSTEM, user, timeout=300, model=model,
                           thinking=True, max_tokens=8192)
-    if err and "EMPTY_CONTENT" in (err or ""):
+    if err and ("EMPTY_CONTENT" in (err or "") or "TRUNCATED" in (err or "")):
         out, used, err = _llm(AUDIT_SYSTEM, user, timeout=240, model=model,
-                              thinking=False, max_tokens=4096)
+                              thinking=False, max_tokens=8192)
     if err:
         return {"ok": False, "error": err, "model": model, "calls": list(CALLS),
                 "usage": _total_usage(), "elapsed_ms": int((time.time() - t0) * 1000)}
@@ -713,14 +801,25 @@ OPT_SYSTEM = """你是「优化模型」，负责让这个 agent 本身越来越
 你会拿到最近的运行数据：调用耗时/成本、引用率、知识库缺口、检查模型的判定、追问轮次。
 你的任务是给出**对 agent 自身**的优化建议（不是对用户电路的）。
 
-每条建议必须包含：
-- 改哪里（prompt / 流程 / 知识库条目 / 工具 / 判据阈值）
-- 为什么（引用数据里的具体现象）
-- 怎么验证改完有效（可执行的判据）
-- 优先级（P0 必做 / P1 应做 / P2 可延后）
+【这个系统里没有的东西，不许建议去改它】
+· 没有人类审查员、没有测试团队、没有产品经理 —— 不许出现"培训人员""组织评审""安排专人"
+· 没有服务器运维团队 —— 不许建议"扩容""上监控平台"
+· 只有：4 个 LLM（指导/执行/检查/优化）、一个知识库 JSON、""" + str(len(calc.ALL)) + """ 支计算器、引用闸门、
+  复用闸门、四本记忆（jsonl）、一个 HTTP 服务和网页前端。**建议只能落在这几样上。**
+
+【每条建议必须过三道自检，过不了就别写】
+1. **有抓手**：说清改哪个文件的哪一段 / 加哪条知识 / 改哪个阈值。
+   ✗ "提高准确性" "优化 prompt" ✓ "在 CLARIFY_SYSTEM 末尾加：每问必须带 ref 字段"
+2. **有数据**：why 里必须引用输入数据中的**具体数字或原文片段**（如"最近 6 次里 4 次 cite_ok=false"）。
+   输入里没有对应数据就写"数据不足，暂不建议"，**不许编造现象**。
+3. **可验证**：verify 必须是**能跑出来的判据**（如"重跑同一需求，cite.ratio ≥ 0.85"），
+   不是"观察是否改善"。
+
+另外：如果输入数据里混着**跟当前需求无关的历史记录**，要在 summary 里点明"本次数据含历史项目残留"，
+不要把旧项目的缺口算到新需求头上。
 
 只输出 JSON：
-{"summary":"一句话","suggestions":[{"priority":"P0","target":"...","why":"...","how":"...","verify":"..."}]}"""
+{"summary":"一句话（必须提到最关键的那个数字）","suggestions":[{"priority":"P0","target":"...","why":"...","how":"...","verify":"..."}]}"""
 
 
 def optimize(window: int = 12, model: str = "") -> Dict:
@@ -744,9 +843,9 @@ def optimize(window: int = 12, model: str = "") -> Dict:
             json.dumps(data, ensure_ascii=False, indent=1))
     out, used, err = _llm(OPT_SYSTEM, user, timeout=300, model=model,
                           thinking=True, max_tokens=8192)
-    if err and "EMPTY_CONTENT" in (err or ""):
+    if err and ("EMPTY_CONTENT" in (err or "") or "TRUNCATED" in (err or "")):
         out, used, err = _llm(OPT_SYSTEM, user, timeout=240, model=model,
-                              thinking=False, max_tokens=4096)
+                              thinking=False, max_tokens=8192)
     if err:
         return {"ok": False, "error": err, "model": model, "calls": list(CALLS),
                 "usage": _total_usage(), "elapsed_ms": int((time.time() - t0) * 1000)}
@@ -816,8 +915,12 @@ def web_search(query: str, count: int = 5, timeout: int = 30) -> Dict[str, Any]:
         items = []
         for it in (d.get("results") or []):
             sc = float(it.get("rerank_score") or 0)
+            url = str(it.get("url") or "")[:300].strip()
+            # ★ 搜索接口会返回带省略号的"假链接"（.../bbs/...tid=123），点不开也核不了
+            if not url.startswith(("http://", "https://")) or "..." in url:
+                continue
             items.append({"title": str(it.get("title") or "")[:120],
-                          "url": str(it.get("url") or "")[:300],
+                          "url": url,
                           "snippet": str(it.get("snippet") or "")[:200],
                           "summary": str(it.get("summary") or "")[:900],
                           "score": sc})
@@ -834,16 +937,152 @@ def web_search(query: str, count: int = 5, timeout: int = 30) -> Dict[str, Any]:
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:120]), "results": []}
 
 
+# 模型常用的参数别名 → 签名参数名（前缀/包含匹配搞不定的那些）
+CALC_ALIAS = {
+    "eta": ("efficiency",), "eff": ("efficiency",), "η": ("efficiency",),
+    "h_peak": ("peak_sun_h",), "h_sun": ("peak_sun_h",), "sun_h": ("peak_sun_h",),
+    "power": ("panel_w", "power_w"), "p": ("panel_w",),
+    "v": ("v_batt", "v_volt", "v_supply"), "volt": ("v_volt", "v_supply"),
+    "n": ("times_per_day", "n_per_day"), "times": ("times_per_day",),
+    "dod": ("dod",), "soc": ("dod",),
+    "dT": ("delta_t_c",), "dt": ("delta_t_c",), "temp": ("delta_t_c",),
+}
+
+
+def calc_fill(md: str) -> tuple:
+    """★ 让计算器**真的执行**，而不是把公式抄给模型让它心算。
+
+    模型写 `[CALC:trace_width_ipc2221(I=1.0, dT=10)]`，
+    后端按签名真跑一遍，把这个标签替换成 `0.51 mm [CALC:trace_width_ipc2221]`。
+
+    返回 (新文本, 成功明细, 失败明细)。
+    """
+    rows, bad = [], []
+    def _coerce(param, raw: str):
+        v = raw.strip().strip('"\'')
+        ann = str(param.annotation)
+        if "bool" in ann:
+            return v.lower() in ("1", "true", "yes", "y", "是", "内部")
+        m = re.match(r"^[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", v.replace(" ", ""))
+        if m:
+            f = float(m.group(0))
+            return int(f) if "int" in ann else f
+        return float(v)
+
+    def _resolve(params, k: str):
+        """把模型写的参数名对到签名参数上：精确 → 前缀 → 包含 → 别名表。"""
+        kl = k.strip().lower()
+        for p in params:
+            if p.name == k.strip():
+                return p.name
+        for p in params:
+            if p.name.lower().startswith(kl) or kl.startswith(p.name.lower()):
+                return p.name
+        for p in params:
+            if kl in p.name.lower() or p.name.lower() in kl:
+                return p.name
+        for alias in CALC_ALIAS.get(kl, ()):
+            if alias in [p.name for p in params]:
+                return alias
+        return None
+
+    def repl(m):
+        name, argstr = m.group(1), m.group(2)
+        fn = calc.ALL.get(name)
+        if not fn:
+            bad.append({"calc": name, "why": "没有这支计算器", "args": argstr[:120]})
+            # ★ 不许把"没执行的调用"留在正文里冒充引用 —— 换成显眼标记
+            return "〔计算器缺失:%s〕" % name
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        kw: Dict[str, Any] = {}
+        pending = []                                  # 名字对不上的，先攒着
+        for pair in argstr.split(","):
+            if "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            k = k.strip()
+            if not k:
+                continue
+            target = _resolve(params, k)
+            if target is None:
+                pending.append((k, v))
+                continue
+            try:
+                kw[target] = _coerce(sig.parameters[target], v)
+            except Exception:                        # noqa: BLE001
+                bad.append({"calc": name, "why": "参数值不是数：%s=%s" % (k, v)})
+                return m.group(0)
+        # ★ 位置回填：模型不会背签名（它写 P=1, h_peak=4, eta=0.4），
+        #   但顺序通常是对的。名字对不上的，按签名剩余参数顺序补进去。
+        #   闸门：**只回填 ASCII 参数名**。中文名（"瞎写=1.0"）多半是模型真搞错了，
+        #   静默塞进第一个参数比报错危险得多 —— 会算出一个"看着对、其实张冠李戴"的数。
+        if pending:
+            ok_pending = [(k, v) for k, v in pending if k.isascii()]
+            free = [p.name for p in params if p.name not in kw]
+            if ok_pending and len(ok_pending) <= len(free):
+                for (k, v), pname in zip(ok_pending, free):
+                    try:
+                        kw[pname] = _coerce(sig.parameters[pname], v)
+                    except Exception:                # noqa: BLE001
+                        bad.append({"calc": name, "why": "参数值不是数：%s=%s" % (k, v)})
+                        return "〔计算器参数不对:%s〕" % name
+            else:
+                bad.append({"calc": name, "why": "参数名对不上：%s"
+                                                  % ",".join(k for k, _ in pending)[:60]})
+                return "〔计算器参数不对:%s〕" % name
+        try:
+            r = fn(**kw)
+        except Exception as e:                       # noqa: BLE001
+            bad.append({"calc": name, "why": "%s: %s" % (type(e).__name__, str(e)[:80])})
+            return "〔计算器报错:%s〕" % name
+        val, unit = r.get("value"), r.get("unit") or ""
+        rows.append({"calc": name, "inputs": kw, "value": val, "unit": unit,
+                     "formula": r.get("formula")})
+        txt = ("%s %s" % (val, unit)).strip()
+        return "%s [CALC:%s]" % (txt, name)
+
+    out = CALC_CALL_RE.sub(repl, md or "")
+    return out, rows, bad
+
+
+def _calc_catalog() -> List[str]:
+    """把计算器清单写进 prompt。
+
+    ★ 2026-12-08 踩坑：原来是"用 1.0 把所有参数试跑一遍拿公式"，
+      新增的 led_series_resistor_ohm 要求 v_supply > v_f，
+      于是 (1.0,1.0,1.0) 直接抛 ValueError → **整个 prompt 构造 500**。
+      教训：**给函数做自检探针，不能用同一组哑值打天下**。
+      现在按顺序试几组探针，全失败也照样把函数名列出来（降级但不崩）。
+    """
+    calcs = []
+    for name, fn in sorted(calc.ALL.items()):
+        npos = fn.__code__.co_argcount - len(fn.__defaults__ or ())
+        nall = fn.__code__.co_argcount
+        r = None
+        for probe in ((1.0,) * nall,
+                      (5.0, 2.0, 10.0) + (1.0,) * (nall - 3),
+                      (10.0, 1.0, 100.0) + (4.3, 0.035, 0.5, 1.0) * 2):
+            try:
+                r = fn(*probe[:nall])
+                break
+            except Exception:                             # noqa: BLE001
+                continue
+        if r:
+            calcs.append("- %s：%s（前提：%s）"
+                         % (name, r["formula"], "；".join(r["assumptions"][:2])))
+        else:
+            doc = (fn.__doc__ or "").strip().splitlines()[0] if fn.__doc__ else name
+            calcs.append("- %s：%s（必填参数 %d 个；前提见函数说明）" % (name, doc, npos))
+    return calcs
+
+
 def _system_prompt() -> str:
     """★ 2026-12-07 调整（用户要求）：
        只预先提供三样工具；**结构与文风不限制**，按用户习惯来。
        唯一保留的硬约束是"可追溯" —— 因为没有来源的数字就是幻觉，那不是风格问题。
     """
-    calcs = []
-    for name, fn in sorted(calc.ALL.items()):
-        r = fn(*([1.0] * (fn.__code__.co_argcount if not fn.__defaults__
-                          else fn.__code__.co_argcount - len(fn.__defaults__))))
-        calcs.append("- %s：%s（前提：%s）" % (name, r["formula"], "；".join(r["assumptions"][:2])))
+    calcs = _calc_catalog()
     return (
         "你是硬件设计指导专家，正在给用户做原理图设计指导。\n\n" + HOUSE_RULES + "\n"
         "**预置三样工具**（优先用它们）：\n"
@@ -860,7 +1099,15 @@ def _system_prompt() -> str:
         "除此之外**不限制**：结构、篇幅、语气、要不要表格、要不要分节 —— 你自己判断，"
         "以「用户偏好」和这次需求的复杂度为准。简单需求就短，复杂需求才分节。\n"
         "缺关键参数时先问（或标为待确认），**绝不编数字**。\n\n"
-        "可用计算器：\n" + "\n".join(calcs)
+        "★★ 计算器**必须真调用**，不许心算。写法：把参数写进方括号，后端会真的执行并把结果填回去：\n"
+        "    线宽取 [CALC:trace_width_ipc2221(current_a=1.0, delta_t_c=10)]\n"
+        "  后端会把它替换成 `0.51 mm [CALC:trace_width_ipc2221]`。\n"
+        "  ✗ 禁止写成 `150mA × 25s = 1.04 mAh` 这种自己算的等式 —— 那叫心算，会算错且无法追溯。\n"
+        "  ✗✗ **最严重**：不许只写 `[CALC:charge_mAh]` 这样的裸标签 —— 没有参数就没有执行，\n"
+        "     后端会把它判为「挂了名头但没算」，比心算还糟（看着合规）。\n"
+        "  ✓ 要写就写 `单次电荷量 [CALC:charge_mAh(current_ma=150, seconds=30)]`，数字由计算器给。\n"
+        "  参数名不必背签名，但**顺序要对**：写不准时后端按位置回填。\n\n"
+        "可用计算器（名字 + 公式 + 前提）：\n" + "\n".join(calcs)
     )
 
 
@@ -962,6 +1209,14 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     md, used, err = _llm(_system_prompt(),
                          _user_prompt(message, slots, entries, web),
                          timeout=300, model=model, thinking=thinking, max_tokens=8192)
+    if err and ("TRUNCATED" in (err or "") or "EMPTY_CONTENT" in (err or "")):
+        # 思考把预算吃光 ⇒ 关掉思考再来一次，别让"被腰斩的文档"或"降级模板"冒充成果
+        md, used2, err2 = _llm(_system_prompt(),
+                               _user_prompt(message, slots, entries, web),
+                               timeout=300, model=model, thinking=False, max_tokens=8192)
+        err = err2 or ""
+        used = used2 or used
+        stages.append(_stage("截断/空内容 → 关思考重试", t, ok=not err, error=err))
     stages.append(_stage("模型组织" if not err else "模型不可用，降级为规则拼装",
                          t, model=used or "-", error=err or ""))
 
@@ -971,17 +1226,48 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
                 "cite": {"ok": None}, "stages": stages,
                 "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": False}
 
+    # ★★ 计算器真执行：把 [CALC:name(参数=值)] 跑成真数字，再回填进文档。
+    #   这是"数字必须由计算器算出"从口号变成可验证事实的唯一办法。
     t = time.time()
-    c = cite.check(md, min_ratio=0.85)
-    if not c.ok:
-        # 一次修补机会：只补引用，不改内容
-        fix = ("下面这份文档有 %d 行技术断言没有来源标签。请**只补 [K-xxx]/[CALC:name] 标签**，"
-               "不要改动任何技术内容，原样返回全文：\n\n%s" % (len(c.unsourced_lines), md))
-        md2, _, err2 = _llm("你只做一件事：给技术断言补来源标签。只输出修改后的全文。", fix)
+    md, calc_rows, calc_bad = calc_fill(md)
+    stages.append(_stage("计算器执行" if calc_rows else "计算器（本次未调用）", t,
+                         n=len(calc_rows), failed=len(calc_bad),
+                         detail=[{"calc": r["calc"], "value": "%s %s" % (r["value"], r["unit"])}
+                                 for r in calc_rows[:8]]))
+
+    t = time.time()
+    _executed = {r["calc"] for r in calc_rows}
+    c = cite.check(md, min_ratio=0.85, executed=_executed)
+    if not c.ok or not c.detail().get("calc_ok", True):
+        # 一次修补机会：只补引用 / 把心算改写成计算器调用，不改技术内容
+        fix = ("下面这份文档有 %d 行技术断言没有来源标签，有 %d 行是自己心算的算式，"
+               "还有 %d 处挂了 [CALC:xxx] 名头但**后端根本没执行**（这种最危险，看着合规其实没算）。\n"
+               "请**只做三件事**：① 给断言补 [K-xxx]/[EXT:...] 标签；"
+               "② 把形如 `a × b = c` 的心算改写成 `[CALC:计算器名(参数=值)]` 调用（带参数！），"
+               "让后端去算；③ 删掉没有参数、没被执行的计算器标签。"
+               "不要改动任何技术结论，原样返回全文：\n\n%s"
+               % (len(c.unsourced_lines), len(c.mental_math), len(c.unexecuted), md))
+        md2, _, err2 = _llm("你只做一件事：给技术断言补来源标签、把心算改写成带参数的计算器调用。"
+                            "只输出修改后的全文。", fix, timeout=300, max_tokens=8192)
         if not err2:
-            c2 = cite.check(md2, min_ratio=0.85)
-            if c2.ok:
+            md2, rows2, bad2 = calc_fill(md2)
+            calc_rows += rows2
+            calc_bad += bad2          # ★ 别把"缺计算器"的信号丢掉 —— 那是优化模型最该看的
+            c2 = cite.check(md2, min_ratio=0.85, executed={r["calc"] for r in calc_rows})
+            if c2.ratio > c.ratio or c2.calc_ratio > c.calc_ratio or len(c2.unexecuted) < len(c.unexecuted):
                 md, c = md2, c2
+    # ★ 模型想用但没有的计算器 = 工具缺口，按分工交给优化模型去造（不是卡住交付）
+    if calc_bad:
+        try:
+            seen = []
+            for b in calc_bad:
+                if b["calc"] not in seen:
+                    seen.append(b["calc"])
+            memory.append("optimizer", "gap", "缺计算器：%s" % "、".join(seen[:4]),
+                          json.dumps(calc_bad[:4], ensure_ascii=False)[:300],
+                          tags=["calc-gap"] + seen[:4])
+        except Exception:                                 # noqa: BLE001
+            pass
     stages.append(_stage("引用校验", t, ok=c.ok, ratio=c.ratio, tags=len(c.tags)))
     if not c.ok:
         # 证据不足通常不是模型的错，而是**知识库没覆盖这个领域**。
@@ -1024,6 +1310,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
             cite_ok=c.ok, model=used)
     return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
+            "calc": {"executed": calc_rows, "failed": calc_bad},
             "web": [{"title": w["title"], "url": w["url"]} for w in ((web or {}).get("results") or [])][:5],
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
