@@ -91,6 +91,16 @@ python -m forge run --requirement "一块锂电池供电的 555 呼吸灯板，T
 
 ---
 
+## 双读者：给人看，也给执行模型看
+
+每份文档末尾自动追加 **「给执行模型的结构化摘要」**（JSON：specs / must_check / kb_refs / next_actions），
+确定性生成、不额外花 token。
+
+主动沟通（CONSULT）与联网（定向抓取/搜索 API）的设计与优先级见
+[`docs/下一步_双读者_主动沟通_联网.md`](docs/下一步_双读者_主动沟通_联网.md) —— **这两项目前尚未实现**。
+
+---
+
 ## 常驻监控与优化日报
 
 ```bash

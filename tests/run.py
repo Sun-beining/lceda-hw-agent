@@ -79,11 +79,16 @@ CASES = [
     ("555 锂电 停振 供电电压", ["K-PROTO-001"]),
     ("呼吸灯 方波 渐变", ["K-PROTO-002"]),
     ("续航 容量 平均电流", ["K-PROTO-004"]),
+    ("ESD TVS 结电容", ["K-ELEC-007"]),
+    ("SPI CPOL CPHA 时序", ["K-DIGI-003"]),
+    ("晶振 负载电容 频偏", ["K-DIGI-005"]),
+    ("继电器 续流 反峰", ["K-PROTO-005"]),
+    ("散热 热过孔 QFN", ["K-PCB-008"]),
 ]
 for q, want in CASES:
     hits = [e["id"] for e in kb.search(q, 3)]
     ok("%-22s → %s" % (q[:20], ",".join(hits)), any(w in hits for w in want), hits)
-ok("知识库共 19 条（含 4 条 555/锂电原型）", len(kb.load()) == 19, len(kb.load()))
+ok("知识库共 39 条（7 个域）", len(kb.load()) == 39, len(kb.load()))
 ok("每条都有 evidence", all((e.get("evidence") or {}).get("source") for e in kb.load()))
 
 print()

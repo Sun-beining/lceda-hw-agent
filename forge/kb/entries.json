@@ -411,5 +411,414 @@
       "PROG",
       "锂电"
     ]
+  },
+  {
+    "id": "K-ELEC-005",
+    "domain": "elec",
+    "title": "上拉/下拉电阻取值：10k 是通用值，不是万能值",
+    "claim": "数字输入的上拉/下拉常取 10kΩ；但 I²C 要按总线电容算（2.2~4.7k），按键可放宽到 47~100k，高阻节点要更小。",
+    "when": "3.3V/5V 逻辑、低速信号；高速或长线另算。",
+    "why": "上拉太小费电、下拉太软抗噪差；取值由「灌电流能力 + 边沿要求 + 功耗」三者折中。",
+    "evidence": {
+      "source": "通用数字设计实践",
+      "locator": "GPIO 上下拉章节",
+      "confidence": "B"
+    },
+    "counter_example": "按键用 1M 下拉：手指没按也会被环境噪声触发。",
+    "calc": null,
+    "tags": [
+      "上拉",
+      "下拉",
+      "GPIO",
+      "10k"
+    ]
+  },
+  {
+    "id": "K-ELEC-006",
+    "domain": "elec",
+    "title": "ADC 分压采样：源阻抗要远小于采样保持电容的充电能力",
+    "claim": "分压电阻太大（如 1M+1M）会让 ADC 采样不准：采样电容来不及充满。经验上源阻抗 < 10kΩ 较安全，或加运放缓冲。",
+    "when": "SAR ADC 单次采样、采样时间固定；ΣΔ 另论。",
+    "why": "采样是 RC 充电过程，源阻抗大则建立时间不够，读数偏低。",
+    "evidence": {
+      "source": "通用 ADC 应用笔记",
+      "locator": "Sampling time / source impedance",
+      "confidence": "B"
+    },
+    "counter_example": "1MΩ 分压直接进 ADC：读数比实际低 10~30%，还随通道切换变化。",
+    "calc": null,
+    "tags": [
+      "ADC",
+      "分压",
+      "采样",
+      "源阻抗"
+    ]
+  },
+  {
+    "id": "K-ELEC-007",
+    "domain": "elec",
+    "title": "ESD/TVS 选型：VRWM、钳位电压、结电容三个数缺一不可",
+    "claim": "TVS 的反向工作电压 VRWM 要略高于信号最高电平；钳位电压要低于被保护器件耐压；数据线要选低结电容（<1.5pF for USB）。",
+    "when": "接口 ESD 防护；电源口还要看浪涌能量。",
+    "why": "选高了不导通（等于没保护），选低了漏电/影响信号；结电容大则边沿变缓。",
+    "evidence": {
+      "source": "IEC 61000-4-2 + 通用 TVS 选型",
+      "locator": "VRWM / VC / Cj",
+      "confidence": "B"
+    },
+    "counter_example": "USB 数据线用 5pF 的 TVS：480Mbps 眼图直接闭合。",
+    "calc": null,
+    "tags": [
+      "ESD",
+      "TVS",
+      "钳位",
+      "结电容"
+    ]
+  },
+  {
+    "id": "K-ELEC-008",
+    "domain": "elec",
+    "title": "自恢复保险丝：按保持电流选，不是按工作电流选",
+    "claim": "PTC 的「保持电流 Ihold」要大于正常工作电流，「跳脱电流 Itrip」约为 2 倍 Ihold；选型还要看环境温度降额。",
+    "when": "USB 供电、电池输出等需要过流保护的场合。",
+    "why": "PTC 是热动作器件，温度越高动作电流越低，所以夏天更容易误跳。",
+    "evidence": {
+      "source": "通用 PTC 规格书",
+      "locator": "Ihold / Itrip / 温度降额",
+      "confidence": "B"
+    },
+    "counter_example": "500mA 负载选 0.5A 保持的 PTC：夏天一热就跳，设备反复重启。",
+    "calc": null,
+    "tags": [
+      "保险丝",
+      "PTC",
+      "过流",
+      "降额"
+    ]
+  },
+  {
+    "id": "K-ELEC-009",
+    "domain": "elec",
+    "title": "电感要看饱和电流，不是额定电流",
+    "claim": "Buck 电感选型必须看 Isat（饱和电流）> 峰值电流，且留 20~30% 余量；只按 Irms 选会在瞬态时饱和、电流失控。",
+    "when": "开关电源、LC 滤波。",
+    "why": "饱和后电感量骤降，限流作用消失，开关管电流尖峰暴涨。",
+    "evidence": {
+      "source": "通用功率电感规格书",
+      "locator": "Isat vs Irms",
+      "confidence": "A"
+    },
+    "counter_example": "按平均电流 1A 选 1A 电感：启动瞬间 2A 就饱和，芯片烧。",
+    "calc": null,
+    "tags": [
+      "电感",
+      "饱和电流",
+      "Buck"
+    ]
+  },
+  {
+    "id": "K-ELEC-010",
+    "domain": "elec",
+    "title": "陶瓷电容有直流偏压效应：标称 10µF 在 5V 下可能只剩 4µF",
+    "claim": "X5R/X7R 陶瓷电容加直流偏压后容量显著下降，越接近额定电压越明显；选型要留 2 倍以上电压余量，或用大封装。",
+    "when": "电源去耦、DC-DC 输入输出。",
+    "why": "铁电体极化随电场饱和，介电常数下降。",
+    "evidence": {
+      "source": "Murata/TDK 电容特性曲线",
+      "locator": "DC bias characteristic",
+      "confidence": "A"
+    },
+    "counter_example": "6.3V/10µF 用在 5V 轨：实际容量只剩 3~4µF，纹波比算的大一倍。",
+    "calc": null,
+    "tags": [
+      "电容",
+      "直流偏压",
+      "降额",
+      "X5R"
+    ]
+  },
+  {
+    "id": "K-ANALOG-003",
+    "domain": "analog",
+    "title": "运放输入失调电压会直接变成输出误差",
+    "claim": "直流放大时，Vos 被放大 (1+Rf/Rg) 倍；高增益直流场合要选低 Vos 型号或做调零/斩波。",
+    "when": "直流或低频小信号放大；交流耦合可忽略。",
+    "why": "Vos 是输入端的等效直流误差源，随增益放大。",
+    "evidence": {
+      "source": "TI Op Amps for Everyone",
+      "locator": "Offset voltage",
+      "confidence": "A"
+    },
+    "counter_example": "Vos=5mV、增益 100：输出偏 0.5V，后级 ADC 直接饱和。",
+    "calc": null,
+    "tags": [
+      "运放",
+      "失调",
+      "直流"
+    ]
+  },
+  {
+    "id": "K-ANALOG-004",
+    "domain": "analog",
+    "title": "比较器不是运放：要么用比较器，要么加迟滞",
+    "claim": "运放做比较器会因无内部迟滞而在阈值附近抖动；必须用比较器 IC，或在运放电路加正反馈迟滞（几十 mV）。",
+    "when": "阈值检测、过零检测、按键/传感器整形。",
+    "why": "输入在阈值附近时的噪声会被高增益放大成多次翻转。",
+    "evidence": {
+      "source": "通用比较器应用笔记",
+      "locator": "Hysteresis",
+      "confidence": "B"
+    },
+    "counter_example": "光敏电阻直接用运放比阈值：临界光线下输出疯狂抖动。",
+    "calc": null,
+    "tags": [
+      "比较器",
+      "迟滞",
+      "抖动"
+    ]
+  },
+  {
+    "id": "K-ANALOG-005",
+    "domain": "analog",
+    "title": "ADC 参考电压的噪声就是测量噪声",
+    "claim": "ADC 的有效位数受 Vref 噪声限制：要 12 位精度，Vref 噪声需 < 1/4096 满量程；用基准 IC 或加 RC 滤波。",
+    "when": "精密测量；普通监控可放宽。",
+    "why": "ADC 输出 = Vin/Vref × 满码，Vref 抖动直接调制结果。",
+    "evidence": {
+      "source": "通用 ADC 精度分析",
+      "locator": "Reference noise",
+      "confidence": "B"
+    },
+    "counter_example": "拿 3.3V LDO 当 12 位 ADC 基准：LDO 有几十 mV 纹波，末 3 位全是噪声。",
+    "calc": null,
+    "tags": [
+      "ADC",
+      "基准",
+      "噪声",
+      "精度"
+    ]
+  },
+  {
+    "id": "K-DIGI-002",
+    "domain": "digital",
+    "title": "UART 跨电平：3.3V TX 接 5V RX 通常可以，反过来不行",
+    "claim": "3.3V 输出接 5V 输入一般能识别（VIH≈0.7VDD=3.5V 时要查手册）；5V 输出接 3.3V 输入必须分压或电平转换。",
+    "when": "跨电压域串口；长线还要考虑隔离。",
+    "why": "CMOS 输入高电平阈值约为 0.7×VDD，5V 域的 3.3V 信号处于临界。",
+    "evidence": {
+      "source": "通用 MCU datasheet VIH/VIL",
+      "locator": "VIH = 0.7 VDD",
+      "confidence": "B"
+    },
+    "counter_example": "5V 单片机 TX 直连 3.3V MCU RX：轻则通信偶发错，重则打穿输入保护二极管。",
+    "calc": null,
+    "tags": [
+      "UART",
+      "电平",
+      "3.3V",
+      "5V"
+    ]
+  },
+  {
+    "id": "K-DIGI-003",
+    "domain": "digital",
+    "title": "SPI 的 CPOL/CPHA 配错，数据会整体错一位",
+    "claim": "主机与从机的 CPOL（空闲电平）与 CPHA（采样沿）必须一致；四组模式里最常用 Mode0（CPOL=0,CPHA=0）与 Mode3。",
+    "when": "任何 SPI 器件；datasheet 通常写明 mode。",
+    "why": "采样沿错开半拍，读到的就是相邻位。",
+    "evidence": {
+      "source": "通用 SPI 时序规范",
+      "locator": "CPOL/CPHA",
+      "confidence": "A"
+    },
+    "counter_example": "Flash 按 Mode0 接，传感器是 Mode3：读 ID 全是 0xFF。",
+    "calc": null,
+    "tags": [
+      "SPI",
+      "CPOL",
+      "CPHA",
+      "时序"
+    ]
+  },
+  {
+    "id": "K-DIGI-004",
+    "domain": "digital",
+    "title": "复位电路：RC 复位在低温/慢上电时不可靠",
+    "claim": "简单 RC 复位在电源缓慢上升或低温时可能复位失败；要求高的场合用专用复位 IC（如 MAX809）或 MCU 内置 BOR。",
+    "when": "工业/宽温设备；消费类可接受 RC。",
+    "why": "RC 的阈值随温度漂移，且上电斜率影响充电时间。",
+    "evidence": {
+      "source": "通用复位 IC 应用笔记",
+      "locator": "Power-on reset",
+      "confidence": "B"
+    },
+    "counter_example": "只有 100nF+10k 的 RC 复位：冬天室外开机偶尔不启动。",
+    "calc": null,
+    "tags": [
+      "复位",
+      "RC",
+      "BOR"
+    ]
+  },
+  {
+    "id": "K-DIGI-005",
+    "domain": "digital",
+    "title": "晶振负载电容按规格书取，取错就是频偏",
+    "claim": "CL 由晶体规格给出（常见 8~20pF），两颗负载电容约等于 2×(CL − Cstray)，Cstray 取 3~5pF。",
+    "when": "无源晶振；有源晶振不需要外部电容。",
+    "why": "负载电容决定振荡频率的牵引量，偏了就是 ppm 级频偏。",
+    "evidence": {
+      "source": "晶体规格书 + MCU 时钟章节",
+      "locator": "CL / Cstray",
+      "confidence": "A"
+    },
+    "counter_example": "12pF 晶体配 22pF 两颗：频偏几十 ppm，UART 高波特率开始丢包。",
+    "calc": null,
+    "tags": [
+      "晶振",
+      "负载电容",
+      "频偏"
+    ]
+  },
+  {
+    "id": "K-PCB-005",
+    "domain": "pcb",
+    "title": "去耦电容的过孔要就近打到地平面上",
+    "claim": "电容地端到平面之间的过孔越近越好；一个焊盘两个过孔比一个孔的地回路电感低约 40%。",
+    "when": "高频数字 IC 的 0.1µF 去耦。",
+    "why": "过孔本身是电感（约 0.5~1nH/个），两个并联减半。",
+    "evidence": {
+      "source": "Ott, EMC Engineering",
+      "locator": "Decoupling layout",
+      "confidence": "B"
+    },
+    "counter_example": "电容放在顶层、地过孔绕到 3mm 外：高频旁路几乎失效。",
+    "calc": null,
+    "tags": [
+      "去耦",
+      "过孔",
+      "地平面"
+    ]
+  },
+  {
+    "id": "K-PCB-006",
+    "domain": "pcb",
+    "title": "电源平面分割会切断回流，除非信号不跨它",
+    "claim": "把电源平面按电压域分割时，任何跨分割的信号都会失去参考面；要么不跨，要么在旁边加缝合电容/改层。",
+    "when": "多电压域板；单电压域无需分割。",
+    "why": "参考面被切断 ⇒ 回流绕行 ⇒ 环路面积与辐射暴增。",
+    "evidence": {
+      "source": "Bogatin, Signal and Power Integrity",
+      "locator": "Split planes",
+      "confidence": "B"
+    },
+    "counter_example": "3.3V/5V 电源分割后，跨域的 I²C 线辐射超标，CE 测试过不去。",
+    "calc": null,
+    "tags": [
+      "电源平面",
+      "分割",
+      "回流"
+    ]
+  },
+  {
+    "id": "K-PCB-007",
+    "domain": "pcb",
+    "title": "差分对过孔要成对打，且旁边要有回流地孔",
+    "claim": "差分对换层时两个过孔要对称、间距保持，附近 1mm 内加地回流孔；单个过孔会造成对内偏斜。",
+    "when": "USB/以太网等差分信号换层。",
+    "why": "过孔引入的寄生参数对内不对称 ⇒ 差模转共模。",
+    "evidence": {
+      "source": "通用高速设计实践",
+      "locator": "Via symmetry",
+      "confidence": "B"
+    },
+    "counter_example": "差分只给一根打过孔：对内偏斜，眼图明显变差。",
+    "calc": null,
+    "tags": [
+      "差分",
+      "过孔",
+      "回流孔"
+    ]
+  },
+  {
+    "id": "K-PCB-008",
+    "domain": "pcb",
+    "title": "散热焊盘要靠热过孔把热导到内层/背面铜",
+    "claim": "QFN/DFN 的散热焊盘需要 4~9 个 0.3mm 热过孔（不盖油）连到大面积地铜；没有热过孔时热阻可能高 3~5 倍。",
+    "when": "功率器件、LDO、DC-DC。",
+    "why": "FR4 导热差（0.3W/mK），铜（~400）才是主要散热路径。",
+    "evidence": {
+      "source": "通用热设计指南",
+      "locator": "Thermal via array",
+      "confidence": "B"
+    },
+    "counter_example": "2A LDO 只靠焊盘散热：结温超 125°C，进入热保护反复重启。",
+    "calc": null,
+    "tags": [
+      "散热",
+      "热过孔",
+      "QFN"
+    ]
+  },
+  {
+    "id": "K-PROC-002",
+    "domain": "process",
+    "title": "拼板与工艺边：不加工艺边，贴片机夹不住",
+    "claim": "拼板时两侧需 5mm 以上工艺边，Mark 点对角放置（直径 1mm，周围 2mm 净空）；异形板要做邮票孔或 V-cut。",
+    "when": "批量贴片；单件打样可免。",
+    "why": "贴片机轨道与定位需要夹持边和光学基准点。",
+    "evidence": {
+      "source": "嘉立创 SMT 工艺说明（需复核）",
+      "locator": "拼板/工艺边",
+      "confidence": "C"
+    },
+    "counter_example": "小板不加工艺边直接下单 SMT：被退回或加收费用。",
+    "calc": null,
+    "tags": [
+      "拼板",
+      "工艺边",
+      "Mark点",
+      "SMT"
+    ]
+  },
+  {
+    "id": "K-PROTO-005",
+    "domain": "prototype",
+    "title": "继电器线圈必须加续流二极管",
+    "claim": "直流继电器线圈两端要并反向二极管（1N4148/1N4007），阴极接电源正；否则断开瞬间的反峰电压可达电源数倍，击穿驱动管。",
+    "when": "所有直流线圈负载（继电器/电磁阀/接触器）。",
+    "why": "线圈是电感，断流时 L·di/dt 产生高压尖峰。",
+    "evidence": {
+      "source": "通用继电器驱动实践",
+      "locator": "Flyback diode",
+      "confidence": "A"
+    },
+    "counter_example": "省掉续流二极管：三极管几天内击穿，表现为继电器偶尔不吸合。",
+    "calc": null,
+    "tags": [
+      "继电器",
+      "续流",
+      "反峰"
+    ]
+  },
+  {
+    "id": "K-PROTO-006",
+    "domain": "prototype",
+    "title": "按键去抖：硬件 RC + 软件确认，两者都要",
+    "claim": "机械按键抖动 5~20ms；硬件用 10k 上拉 + 100nF 到地，软件再延时 10~20ms 二次确认。只做软件也能用，但长线时硬件更稳。",
+    "when": "面板按键、复位键。",
+    "why": "触点弹跳会产生多次边沿，中断方式下尤其致命。",
+    "evidence": {
+      "source": "通用按键设计实践",
+      "locator": "Debounce",
+      "confidence": "B"
+    },
+    "counter_example": "只用中断不做去抖：按一次计数加 3~5。",
+    "calc": null,
+    "tags": [
+      "按键",
+      "去抖",
+      "RC"
+    ]
   }
 ]

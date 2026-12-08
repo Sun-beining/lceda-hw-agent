@@ -831,6 +831,24 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
                       tags=["cite"])
     except Exception:                                     # noqa: BLE001
         pass
+    # ★ 双读者：同一份文件，给人看的是正文；给执行模型看的是这个结构化附录
+    try:
+        appendix = {
+            "goal": message,
+            "specs": slots,
+            "must_check": ["ERC=0", "组件重叠=0", "每条网标号数=引脚数",
+                           "原生 DRC=0", "控阻抗线：解析与场求解差<5%"],
+            "kb_refs": [e["id"] for e in entries],
+            "open_questions": [q.get("q") for q in
+                               (missing_slots(message, slots) if not slots else [])],
+            "next_actions": ["按 specs 选型", "画原理图并过 ERC",
+                             "布局后跑原生 DRC", "叠层与阻抗双算", "导出制造包"],
+        }
+        md = md.rstrip() + "\n\n## 附录：给执行模型的结构化摘要\n\n```json\n" \
+             + json.dumps(appendix, ensure_ascii=False, indent=1) + "\n```\n"
+    except Exception:                                     # noqa: BLE001
+        pass
+
     _u = _total_usage()
     _record("ask", int((time.time() - t_all) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
