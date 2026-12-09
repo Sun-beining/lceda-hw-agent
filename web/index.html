@@ -303,6 +303,7 @@
           <button class="icobtn" id="btnTools" title="工具 / Skill / MCP（按角色授权）">⚙</button>
           <button class="icobtn" id="btnSched" title="定时任务">⏱</button>
           <button class="icobtn" id="btnPh" title="信息素板：四个模型靠这个交接">🐜</button>
+          <button class="icobtn" id="btnKey" title="我的 API Key（用自己的模型，记自己的 token）">🔑</button>
           <div class="grow"></div>
           <select id="model" title="用哪个大模型"></select>
           <button class="send" id="send">发送</button>
@@ -930,11 +931,9 @@ const SERVED = location.protocol.indexOf("http") === 0;
     }
   }).catch(() => {});
 
-  fetch("/api/models").then(r => r.json()).then(m => {
-    const sel = document.getElementById("model");
-    if (!sel || !m.models) return;
-    sel.innerHTML = m.models.map(x => `<option value="${x.id}">${x.label}</option>`).join("");
-  }).catch(() => {});
+  // ★ 模型下拉：分两组 —— 服务端已配的 / 我的 Key 的
+  //   选「我的 Key」那组时，请求会带上 conn（base+key），用你自己的额度
+  loadModels();
   // ★ 角色选择器：对话框里决定"跟哪一个模型说话"
   fetch("/api/roles").then(r => r.json()).then(d => {
     const sel = document.getElementById("role");
@@ -967,6 +966,199 @@ const SERVED = location.protocol.indexOf("http") === 0;
 let LAST_MD = "";
 let LAST_REQ = "", LAST_SLOTS = {}, LAST_MODEL = "";
 let ROLE_INFO = {}, ATTACH = [], CUR_TASK = "";
+let MODEL_INFO = {}, PV_INFO = {};   // 模型/厂商详情（BYOK 分组用；不挂 window，方便单测）
+
+/* ══ BYOK：用户自带的 key，只存浏览器，服务端不落盘 ══ */
+const KEY_STORE = "forge_keys_v1";
+function loadKeys() {
+  try { return JSON.parse(localStorage.getItem(KEY_STORE) || "{}") || {}; }
+  catch (e) { return {}; }
+}
+function saveKeys(o) {
+  try { localStorage.setItem(KEY_STORE, JSON.stringify(o)); } catch (e) {}
+}
+function myKey(pid) { return (loadKeys()[pid] || {}).key || ""; }
+function mask(k) { return k ? k.slice(0, 6) + "…" + k.slice(-4) : ""; }
+
+/* ══ 模型下拉：服务端已配 + 我的 Key 两组 ══ */
+MODEL_INFO = {};
+async function loadModels() {
+  const sel = document.getElementById("model");
+  if (!sel) return;
+  const keys = loadKeys();
+  let server = [], byok = [];
+  try {
+    const d = await (await fetch("/api/providers")).json();
+    PV_INFO = {};
+    (d.providers || []).forEach(p => { PV_INFO[p.id] = p; });
+    (d.providers || []).forEach(p => {
+      (p.models || []).forEach(m => {
+        const info = { id: m.id, provider: p.id, base: p.base, byok: false,
+                       label: `${p.name} · ${m.label}` };
+        MODEL_INFO[m.id] = info;
+        if (p.has_server_key) server.push(info);
+      });
+    });
+  } catch (e) {}
+  // 我的 Key：每个已存 key 的厂商，把它的模型都列出来
+  Object.entries(keys).forEach(([pid, rec]) => {
+    if (!rec || !rec.key) return;
+    if (pid === "custom") {
+      if (rec.model) {
+        const id = "byok:custom:" + rec.model;
+        MODEL_INFO[id] = { id: rec.model, provider: "custom",
+          base: rec.base, byok: true, label: `我的 · ${rec.model}` };
+        byok.push(MODEL_INFO[id]);
+      }
+      return;
+    }
+    const pv = (PV_INFO || {})[pid];
+    if (!pv) return;
+    (pv.models || []).forEach(m => {
+      const id = "byok:" + pid + ":" + m.id;
+      MODEL_INFO[id] = { id: m.id, provider: pid, base: pv.base,
+                                byok: true, label: `我的 · ${pv.name} · ${m.label}` };
+      byok.push(MODEL_INFO[id]);
+    });
+  });
+  const opt = (arr) => arr.map(x => `<option value="${x.byok ? "byok:" + x.provider + ":" + x.id : x.id}">${esc(x.label)}</option>`).join("");
+  let html = "";
+  if (server.length) html += `<optgroup label="服务端已配（记服务端账）">${opt(server)}</optgroup>`;
+  if (byok.length) html += `<optgroup label="我的 Key（记你的 token）">${opt(byok)}</optgroup>`;
+  if (!html) html = `<option value="">（没有可用模型）</option>`;
+  sel.innerHTML = html;
+  // 有 server 模型时默认选第一个 server 的；否则选第一个 byok 的
+  const first = sel.querySelector("optgroup option");
+  if (first) sel.value = first.value;
+}
+
+
+function withConn(o) {
+  const c = buildConn();
+  return c ? Object.assign({}, o, { conn: c }) : o;
+}
+
+/* 当前选中的模型如果是"我的 key"，就组一个 conn 随请求发出去 */
+function buildConn() {
+  const sel = document.getElementById("model");
+  const mid = (sel || {}).value || "";
+  const info = (MODEL_INFO || {})[mid];
+  if (!info || !info.byok) return null;
+  const rec = loadKeys()[info.provider] || {};
+  if (!rec.key) return null;
+  return { base: info.base || rec.base || "", key: rec.key,
+           provider: info.provider, model: info.id };
+}
+
+/* ══ 我的 API Key 面板 ══ */
+async function renderKeys(box) {
+  box.innerHTML = `<div class="panel"><h4>我的 API Key<span class="x" data-x>×</span></h4>
+    <p class="hint">加载中…</p></div>`;
+  try {
+    const d = await (await fetch("/api/providers")).json();
+    const keys = loadKeys();
+    const rows = (d.providers || []).map(p => {
+      const rec = keys[p.id] || {};
+      const has = !!rec.key;
+      return `<div class="row">
+        <span class="nm">${esc(p.name)}</span>
+        ${p.has_server_key ? `<span class="tag ok">服务端已配</span>` : `<span class="tag no">服务端没配</span>`}
+        ${has ? `<span class="tag ok">我的：${esc(mask(rec.key))}</span>` : ""}
+        <span class="grow"></span>
+        <input type="text" data-k="${esc(p.id)}" placeholder="粘 ${esc(p.env)}"
+               value="" style="width:220px" autocomplete="off" spellcheck="false">
+        <button class="mini" data-kt="${esc(p.id)}">测</button>
+        <button class="mini" data-ks="${esc(p.id)}">存</button>
+        ${has ? `<button class="mini" data-kc="${esc(p.id)}">删</button>` : ""}
+      </div>
+      <div class="hint" data-km="${esc(p.id)}" style="margin:-2px 0 4px"></div>`;
+    }).join("");
+    const cu = keys.custom || {};
+    box.innerHTML = `<div class="panel"><h4>我的 API Key<span class="x" data-x>×</span></h4>
+      <p class="hint" style="margin:0 0 8px">
+        <b>${esc(d.byok_note || "")}</b><br>
+        粘上之后，模型下拉里会多出「我的 Key」那一组，选它就用你的额度、记你的 token。
+      </p>
+      ${rows}
+      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px;flex-direction:column;align-items:stretch;gap:5px">
+        <b style="font-size:12px">自定义（任何 OpenAI 兼容接口）</b>
+        <span class="hint">${esc((d.custom || {}).note || "")}</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input type="text" id="cuBase" placeholder="base，如 ${esc((d.custom || {}).example_base || "")}"
+                 value="${esc(cu.base || "")}" style="flex:1;min-width:200px">
+          <input type="text" id="cuModel" placeholder="模型名，如 gpt-4o-mini"
+                 value="${esc(cu.model || "")}" style="width:160px">
+          <input type="text" id="cuKey" placeholder="key" value="" style="width:180px">
+          <button class="mini" id="cuTest">测</button>
+          <button class="mini" id="cuSave">存</button>
+        </div>
+        <span class="hint" id="cuMsg"></span>
+      </div>
+    </div>`;
+    box.querySelector("[data-x]").onclick = () => renderPanel("");
+    box.querySelectorAll("[data-kt]").forEach(b => b.onclick = async () => {
+      const pid = b.dataset.kt;
+      const inp = box.querySelector(`[data-k="${pid}"]`);
+      const key = (inp.value || "").trim() || myKey(pid);
+      const msg = box.querySelector(`[data-km="${pid}"]`);
+      if (!key) { msg.textContent = "先粘一个 key"; return; }
+      b.textContent = "测…";
+      const r = await (await fetch("/api/keytest", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: pid, key })
+      })).json();
+      b.textContent = "测";
+      msg.innerHTML = r.ok
+        ? `<span style="color:var(--accent-ink)">✔ 能用（${esc(r.model)}）· ${esc(r.note || "")}</span>`
+        : `<span style="color:var(--warn)">✘ ${esc(r.error || "失败")} ${esc((r.detail || "").slice(0, 90))}</span>`;
+    });
+    box.querySelectorAll("[data-ks]").forEach(b => b.onclick = () => {
+      const pid = b.dataset.ks;
+      const inp = box.querySelector(`[data-k="${pid}"]`);
+      const key = (inp.value || "").trim();
+      if (!key) { box.querySelector(`[data-km="${pid}"]`).textContent = "输入框是空的"; return; }
+      const o = loadKeys(); o[pid] = { key }; saveKeys(o);
+      renderPanel(""); renderPanel("keys"); loadModels();
+    });
+    box.querySelectorAll("[data-kc]").forEach(b => b.onclick = () => {
+      const o = loadKeys(); delete o[b.dataset.kc]; saveKeys(o);
+      renderPanel(""); renderPanel("keys"); loadModels();
+    });
+    const t = box.querySelector("#cuTest");
+    if (t) t.onclick = async () => {
+      const base = box.querySelector("#cuBase").value.trim();
+      const model = box.querySelector("#cuModel").value.trim();
+      const key = box.querySelector("#cuKey").value.trim();
+      const msg = box.querySelector("#cuMsg");
+      if (!base || !model || !key) { msg.textContent = "base / 模型名 / key 三个都要填"; return; }
+      t.textContent = "测…";
+      const r = await (await fetch("/api/keytest", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "custom", key, base, model })
+      })).json();
+      t.textContent = "测";
+      msg.innerHTML = r.ok
+        ? `<span style="color:var(--accent-ink)">✔ 能用（${esc(r.model)}）</span>`
+        : `<span style="color:var(--warn)">✘ ${esc(r.error || "失败")} ${esc((r.detail || "").slice(0, 90))}</span>`;
+    };
+    const sv2 = box.querySelector("#cuSave");
+    if (sv2) sv2.onclick = () => {
+      const base = box.querySelector("#cuBase").value.trim();
+      const model = box.querySelector("#cuModel").value.trim();
+      const key = box.querySelector("#cuKey").value.trim();
+      if (!base || !model) { box.querySelector("#cuMsg").textContent = "base 和模型名要填"; return; }
+      const o = loadKeys();
+      o.custom = { base, model, key: key || (o.custom || {}).key || "" };
+      saveKeys(o);
+      renderPanel(""); renderPanel("keys"); loadModels();
+    };
+  } catch (e) {
+    box.innerHTML = `<div class="panel"><h4>我的 API Key<span class="x" data-x>×</span></h4>
+      <p class="hint">读取失败：${esc(String(e.message || e))}</p></div>`;
+    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+  }
+}
+
 
 /* ══ 侧栏面板：工具 / 定时任务 / 信息素板 ══ */
 function renderPanel(which) {
@@ -977,6 +1169,7 @@ function renderPanel(which) {
   if (which === "tools") return renderTools(box);
   if (which === "sched") return renderSched(box);
   if (which === "ph") return renderPheromone(box);
+  if (which === "keys") return renderKeys(box);
   box.innerHTML = "";
 }
 
@@ -1197,7 +1390,7 @@ async function renderPheromone(box) {
 async function apiClarify(message, model) {
   const r = await fetch("/api/clarify", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, model: model || "" })
+    body: JSON.stringify(withConn({ message, model: model || "" }))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -1206,11 +1399,11 @@ async function apiClarify(message, model) {
 async function apiAsk(message, slots, model, round) {
   const r = await fetch("/api/ask", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+    body: JSON.stringify(withConn({
       message, slots: slots || {}, model: model || "",
       round: round || 1,
       thinking: !!(document.getElementById("think") || {}).checked
-    })
+    }))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -1262,7 +1455,9 @@ function stagesHtml(d) {
   const dyn = d.dynamic === true ? '<span class="ok">模型生成的追问</span>'
     : d.dynamic === false ? '<span class="no">兜底清单</span>' : "";
   const u = d.usage || {};
-  const cost = (u.cost_cny != null) ? "¥" + Number(u.cost_cny).toFixed(4) : "";
+  // ★ BYOK 的模型我们不知道单价 —— 显示"你的额度"，不显示一个假的 ¥0.0000
+  const cost = u.price_unknown ? "按你的账单"
+    : (u.cost_cny != null) ? "¥" + Number(u.cost_cny).toFixed(4) : "";
   const tok = u.total_tokens ? (u.total_tokens + " tokens") : "";
   const money = [tok, cost].filter(Boolean).join(" · ");
   // 计算器明细（可展开）
@@ -1508,7 +1703,8 @@ async function generate(req) {
       const mdl = (document.getElementById("model") || {}).value || "";
       const d = await (await fetch("/api/ask", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: req, role: _role, model: mdl, task: CUR_TASK })
+        body: JSON.stringify(withConn({ message: req, role: _role, model: mdl,
+                                        task: CUR_TASK }))
       })).json();
       tk.stop();
       if (d.reply) {
@@ -1643,7 +1839,7 @@ async function discussNext(req, slots, qa, round, bubble, model) {
 async function apiAudit(md, message, model) {
   const r = await fetch("/api/audit", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ md, message, model: model || "" })
+    body: JSON.stringify(withConn({ md, message, model: model || "" }))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -1659,7 +1855,8 @@ async function apiDaily() {
 
 async function apiOptimize() {
   const r = await fetch("/api/optimize", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(withConn({}))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -1668,7 +1865,7 @@ async function apiOptimize() {
 async function apiDiscuss(message, qa, round, model) {
   const r = await fetch("/api/discuss", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, qa: qa || [], round: round || 2, model: model || "" })
+    body: JSON.stringify(withConn({ message, qa: qa || [], round: round || 2, model: model || "" }))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -1760,6 +1957,8 @@ document.querySelectorAll(".chip").forEach(c => c.onclick = () => { input.value 
   if (bT) bT.onclick = () => { const on = bT.classList.contains("on"); renderPanel("tools"); mark(bT, !on); mark(bS, false); mark(bP, false); };
   if (bS) bS.onclick = () => { const on = bS.classList.contains("on"); renderPanel("sched"); mark(bS, !on); mark(bT, false); mark(bP, false); };
   if (bP) bP.onclick = () => { const on = bP.classList.contains("on"); renderPanel("ph"); mark(bP, !on); mark(bT, false); mark(bS, false); };
+  const bK = document.getElementById("btnKey");
+  if (bK) bK.onclick = () => { const on = bK.classList.contains("on"); renderPanel("keys"); mark(bK, !on); mark(bT, false); mark(bS, false); mark(bP, false); };
 
   // 附件：文本文件读进对话，二进制只记名字（不假装能读）
   if (bA && fp) {

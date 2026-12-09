@@ -478,6 +478,8 @@ def _total_usage() -> Dict[str, Any]:
         "cost_cny": round(sum(c.get("cost_cny") or 0 for c in llm), 6),
         "model": llm[-1].get("model"),
         "n_calls": len(llm),
+        # ★ BYOK：单价未知时不许报一个假的钱数，前端据此显示"按你的账单"
+        "price_unknown": bool(LAST_USAGE.get("price_unknown")),
     }
 
 
@@ -536,7 +538,62 @@ def _price_of(model_id: str) -> Dict[str, float]:
         for m in pv["models"]:
             if m["id"] == model_id:
                 return m.get("price_cny") or {"in": 1, "out": 2}
-    return {"in": 1, "out": 2}
+    # ★ BYOK 的模型我们不知道价 —— 不能瞎填 1/2 元（会报出一个假的钱数）
+    return {"in": 0.0, "out": 0.0, "unknown": 1}
+
+
+# ══ BYOK：用户自带的 key 用线程局部变量传，不加参数、不落盘 ══
+_CONN = threading.local()
+
+
+def set_conn(conn: Optional[Dict[str, Any]]) -> None:
+    """每次请求开始时设一次。**只活在这个线程里，请求结束就没了。**"""
+    _CONN.conn = conn or None
+
+
+def cur_conn() -> Optional[Dict[str, Any]]:
+    return getattr(_CONN, "conn", None)
+
+
+def keytest(provider: str, key: str, base: str = "", model: str = "") -> Dict[str, Any]:
+    """验一下这个 key 能不能用。**只发一个最小的请求**（1 token），不烧钱。
+
+    返回里**绝不回显 key** —— 只给前 6 位 + 后 4 位，方便用户确认自己粘对没。
+    """
+    key = (key or "").strip()
+    if not key:
+        return {"ok": False, "error": "key 是空的"}
+    if len(key) < 12:
+        return {"ok": False, "error": "key 太短，像是没复制全"}
+    pv = next((p for p in PROVIDERS if p["id"] == provider), None)
+    if not base:
+        base = (pv or {}).get("base", "")
+    if not model:
+        model = ((pv or {}).get("models") or [{}])[0].get("id", "")
+    if not base or not model:
+        return {"ok": False, "error": "缺 base 或 model（自定义厂商必须两个都填）"}
+    body = json.dumps({"model": model, "max_tokens": 1,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+    req = urllib.request.Request(
+        base.rstrip("/") + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        got = d.get("model") or model
+        return {"ok": True, "provider": provider, "model": got,
+                "masked": key[:6] + "…" + key[-4:],
+                "ms": int((time.time() - t0) * 1000),
+                "note": "能用。这个 key 只存在你的浏览器里，服务端不保存。"}
+    except urllib.error.HTTPError as e:
+        raw = e.read()[:300].decode("utf-8", "replace")
+        hint = {401: "key 无效或已过期", 403: "没开通额度 / 权限不足",
+                404: "base 或 model 写错了", 429: "限流或欠费"}.get(e.code, "")
+        return {"ok": False, "status": e.code, "error": "HTTP %s %s" % (e.code, hint),
+                "detail": raw[:200]}
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:150])}
 
 
 # ★ 2026-12-07 实测：有 key ≠ key 能用。当时四家里只有 deepseek 与智谱通过，
@@ -564,12 +621,30 @@ def pick_role_models() -> Dict[str, str]:
 
 
 def _llm(system: str, user: str, timeout: int = 90, model: str = "",
-         thinking: bool = False, max_tokens: int = 4096) -> tuple:
-    """调 DeepSeek。返回 (text, model, error)。没有 key 就直接返回错误，不假装。"""
-    pv = _provider_of(model) if model else PROVIDERS[0]
-    key = _env((pv or {}).get("env", "DEEPSEEK_API_KEY")).strip()
+         thinking: bool = False, max_tokens: int = 4096,
+         conn: Optional[Dict[str, Any]] = None) -> tuple:
+    """调模型。返回 (text, model, error)。没有 key 就直接返回错误，不假装。
+
+    ★ conn（BYOK，2026-12-09）：用户自带 key 时走这里。
+      {"base": "https://...", "key": "sk-...", "provider": "deepseek|custom"}
+      优先级：conn > 服务端环境变量。
+      **key 只在这一个函数里用，不落盘、不回传、不进日志。**
+    """
+    conn = conn or cur_conn()
+    if conn and conn.get("key"):
+        pv = {"id": conn.get("provider") or "custom",
+              "name": conn.get("provider") or "自定义",
+              "base": conn.get("base") or "https://api.deepseek.com"}
+        key = str(conn["key"]).strip()
+        model = conn.get("model") or model
+        _byok = True
+    else:
+        pv = _provider_of(model) if model else PROVIDERS[0]
+        key = _env((pv or {}).get("env", "DEEPSEEK_API_KEY")).strip()
+        _byok = False
     if not key:
-        return "", "", "NO_KEY(%s)" % (pv or {}).get("env", "?")
+        return "", "", "NO_KEY(%s)" % ((pv or {}).get("env")
+                                       or (pv or {}).get("name") or "?")
     base = (pv or {}).get("base", "https://api.deepseek.com")
     payload = {
         "model": model or "deepseek-flash",
@@ -579,6 +654,7 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         # ★ 官方文档：thinking 默认开启(effort=high)；交付物要的是答案不是 CoT，
         #   所以文档生成显式关闭；thinking 模式下 temperature 无效，故只在非思考时设。
     }
+    # thinking 字段只有 DeepSeek 认；别家传了会 400（BYOK 时尤其要注意）
     if (pv or {}).get("id") == "deepseek":
         payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
     if not thinking:
@@ -594,8 +670,11 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         u = d.get("usage") or {}
         mid = d.get("model", "deepseek-flash")
         price = _price_of(mid)
-        pin, pout = float(price.get("in", 1.0)), float(price.get("out", 2.0))
+        pin, pout = float(price.get("in", 0.0)), float(price.get("out", 0.0))
+        # ★ BYOK 的模型不知道单价 —— 记 0 并标 unknown，不编一个数骗人
         cost = ((u.get("prompt_tokens") or 0) * pin + (u.get("completion_tokens") or 0) * pout) / 1e6
+        if price.get("unknown"):
+            LAST_USAGE["price_unknown"] = 1
         msg = d["choices"][0].get("message") or {}
         content = (msg.get("content") or "").strip()
         fr = d["choices"][0].get("finish_reason")
@@ -2039,6 +2118,29 @@ class Handler(BaseHTTPRequestHandler):
                 tids = pheromone.tasks()
                 self._json({"tasks": tids[:20],
                             "latest": pheromone.stats(tids[0]) if tids else None})
+        elif p == "/api/providers":
+            # BYOK：给"我的 API Key"面板用
+            out = []
+            for pv in PROVIDERS:
+                out.append({
+                    "id": pv["id"], "name": pv["name"], "base": pv["base"],
+                    "has_server_key": bool(_env(pv["env"])),
+                    "env": pv["env"],
+                    "models": [{"id": m["id"], "label": m["label"],
+                                "free": bool(m.get("free")),
+                                "price": m.get("price_cny")} for m in pv["models"]],
+                })
+            self._json({
+                "providers": out,
+                "custom": {"id": "custom", "name": "自定义（任何 OpenAI 兼容接口）",
+                           "need_base": True,
+                           "example_base": "https://api.openai.com/v1",
+                           "note": "只要对方兼容 /chat/completions 就能用；"
+                                   "base 填到 /v1 为止，不要带 /chat/completions"},
+                "byok_note": "Key 只存在你的浏览器（localStorage），"
+                             "随请求发给本地服务，服务端**不落盘**；"
+                             "关掉页面/清缓存就没了。",
+            })
         elif p == "/api/schedules":
             self._json({"schedules": SCHED["items"], "running": SCHED["running"],
                         "ticks": SCHED["ticks"], "last": SCHED["last"]})
@@ -2056,7 +2158,7 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/pheromone/reply", "/api/pheromone/revoke",
                          "/api/schedules/add", "/api/schedules/toggle",
                          "/api/schedules/del", "/api/registry/upsert",
-                         "/api/registry/toggle", "/api/registry/probe",
+                         "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
             self._json({"error": "not found"}, 404)
             return
@@ -2066,6 +2168,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:                                     # noqa: BLE001
             self._json({"error": "bad json"}, 400)
             return
+        # ★ BYOK：把用户自带的 key 放进线程局部，整条链（ask→audit→optimize）都能用
+        try:
+            set_conn(body.get("conn") or None)
+        except Exception:                                 # noqa: BLE001
+            pass
         msg = (body.get("message") or "").strip()
         # optimize 不需要用户消息（它看的是运行数据）；其余接口必须有
         _NO_MSG = ("/api/optimize", "/api/pref", "/api/tools/draft", "/api/tools/install",
@@ -2073,6 +2180,7 @@ class Handler(BaseHTTPRequestHandler):
                    "/api/pheromone/reply", "/api/pheromone/revoke",
                    "/api/schedules/add", "/api/schedules/toggle", "/api/schedules/del",
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
+                   "/api/keytest",
                    "/api/watch/start", "/api/watch/stop", "/api/watch/report")
         if not msg and route not in _NO_MSG:
             self._json({"error": "empty message"}, 400)
@@ -2105,6 +2213,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/optimize":
                 self._json(optimize(int(body.get("window") or 12), body.get("model") or ""))
+                return
+            if route == "/api/keytest":
+                self._json(keytest(body.get("provider") or "",
+                                   body.get("key") or "",
+                                   body.get("base") or "",
+                                   body.get("model") or ""))
                 return
             if route == "/api/pheromone/approve":
                 self._json(pheromone.approve(body.get("task") or "",
