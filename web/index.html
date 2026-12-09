@@ -76,19 +76,6 @@
   main.chat{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid var(--line)}
   .art{display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff}
 
-  /* ⑤ 独立界面（切换，不是弹窗）：盖住 对话+产物 两栏
-     ★ 不能用 grid-column 显式定位 —— 那会把 auto-placement 的 main/art 挤到第二行，
-       把对话压成细条（实测踩过）。用绝对定位覆盖，不参与网格排布。 */
-  .view{position:absolute; top:0; right:0; bottom:0; left:288px; z-index:6;
-        background:var(--panel); display:flex; flex-direction:column;
-        min-height:0; min-width:0}
-  .view[hidden]{display:none}
-  @media (max-width:1180px){ .view{left:252px} }
-  .view-h{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid var(--line)}
-  .view-h b{font-size:13.5px}
-  .view-h .muted{font-size:12px;color:var(--muted)}
-  .view-b{flex:1;overflow:auto;padding:16px 20px 28px}
-
   /* ⑥ 模态窗口 */
   .modal{position:fixed;inset:0;z-index:50;background:rgba(16,38,42,.28);
          display:flex;align-items:center;justify-content:center;padding:24px}
@@ -430,6 +417,7 @@
           <button class="tab" data-tab="sch">原理图</button>
           <button class="tab" data-tab="pcb">PCB Layout</button>
           <button class="tab" data-tab="check">检查表</button>
+          <button class="tab" data-tab="log">日志</button>
         </div>
         <div class="tools">
           <button class="ghost" id="copy">复制</button>
@@ -446,17 +434,15 @@
       </div>
   </aside>
 
-  <!-- ⑤ 独立界面：任务板（不是弹窗，是切到另一个界面） -->
-  <section class="view" id="viewTask" hidden>
-    <div class="view-h">
-      <button class="ghost" id="viewBack">← 返回对话</button>
-      <b id="viewTitle">任务板</b>
-      <span id="viewSub" class="muted"></span>
-      <div class="grow"></div>
-      <button class="ghost" id="viewRefresh">刷新</button>
-    </div>
-    <div class="view-b" id="viewBody"></div>
-  </section>
+</div>
+
+<!-- ⑦ 确认弹窗（模型提出申请时自动弹） -->
+<div class="modal" id="confirm" hidden>
+  <div class="modal-box" style="width:min(540px,92vw)">
+    <div class="modal-h"><b>模型申请跟你确认</b>
+      <button class="mx" id="confirmX" title="关闭">×</button></div>
+    <div class="modal-b" id="confirmBody"></div>
+  </div>
 </div>
 
 <!-- ⑥ 模态窗口（工具 / Key 从这里弹） -->
@@ -926,16 +912,25 @@ function htmlToMd(html) {
 
 /* ── 交互 ── */
 const msgs = document.getElementById("msgs");
+const WELCOME_HTML = msgs ? msgs.innerHTML : "";   // 切任务时用它复原欢迎语
 
 /* ── 聊天记录持久化（localStorage；只存文字，交互卡片不恢复）── */
-const HIST_KEY = "forge_chat_v1", DOC_KEY = "forge_doc_v1";
+/* ★ 每个任务独立的对话与产物（用户 2026-12-09：不同任务有不同的对话栏和产物框）
+   所以 key 要带 task_id；没任务时用 _draft 作为草稿区 */
+const HIST_BASE = "forge_chat_v2", DOC_BASE = "forge_doc_v2";
+function histKey() { return HIST_BASE + ":" + (CUR_TASK || "_draft"); }
+function docKey() { return DOC_BASE + ":" + (CUR_TASK || "_draft"); }
 let HIST = [];
-try { HIST = JSON.parse(localStorage.getItem(HIST_KEY) || "[]"); } catch (e) { HIST = []; }
+function loadHist() {
+  try { HIST = JSON.parse(localStorage.getItem(histKey()) || "[]") || []; }
+  catch (e) { HIST = []; }
+}
+loadHist();
 
 function pushHist(who, text) {
   HIST.push({ who, text: String(text || "").slice(0, 800) });
   HIST = HIST.slice(-60);
-  try { localStorage.setItem(HIST_KEY, JSON.stringify(HIST)); } catch (e) {}
+  try { localStorage.setItem(histKey(), JSON.stringify(HIST)); } catch (e) {}
 }
 
 function renderHist() {
@@ -957,7 +952,7 @@ function renderHist() {
 
 document.getElementById("clear").onclick = () => {
   HIST = [];
-  try { localStorage.removeItem(HIST_KEY); localStorage.removeItem(DOC_KEY); } catch (e) {}
+  try { localStorage.removeItem(histKey()); localStorage.removeItem(docKey()); } catch (e) {}
   msgs.innerHTML = "";
   document.getElementById("doc").innerHTML =
     `<div class="empty"><div><h3>已清空</h3><p>重新描述需求即可</p></div></div>`;
@@ -984,9 +979,7 @@ async function loadTasks() {
           ${t.pending ? `<span class="st warn">${t.pending} 待批</span>` : ""}</span>
       </button>`).join("");
     box.querySelectorAll("[data-tk]").forEach(b => b.onclick = () => {
-      CUR_TASK = b.dataset.tk;
-      loadTasks();
-      renderPanel("tasks");
+      switchTask(b.dataset.tk);
     });
   } catch (e) {
     box.innerHTML = `<div class="hint" style="padding:8px 10px">后端未连上</div>`;
@@ -1009,23 +1002,14 @@ async function loadTasks() {
     };
   });
   const nb = document.getElementById("btnNew");
-  if (nb) nb.onclick = () => {
-    HIST = [];
-    try { localStorage.removeItem(HIST_KEY); localStorage.removeItem(DOC_KEY); } catch (e) {}
-    msgs.innerHTML = "";
-    document.getElementById("doc").innerHTML =
-      `<div class="empty"><div><h3>新任务</h3><p>说需求，我先问清楚再出稿</p></div></div>`;
-    LAST_MD = ""; CUR_TASK = "";
-    loadTasks();
-    const inp = document.getElementById("input");
-    if (inp) { inp.value = ""; inp.focus(); }
-  };
+  if (nb) nb.onclick = () => renderPanel("tasks");   // 新建任务：先起名 + 选工作空间
   loadTasks();
   setInterval(loadTasks, 30000);
+  setInterval(pollPending, 20000);
 
   // 调试/书签入口：地址带 #tools / #keys / #tasks 就直接打开对应界面
   const h = (location.hash || "").replace("#", "");
-  if (["tools", "keys", "tasks"].indexOf(h) >= 0) {
+  if (["tools", "keys", "tasks", "log"].indexOf(h) >= 0) {
     setTimeout(() => renderPanel(h), 500);
   }
 })();
@@ -1074,6 +1058,7 @@ function splitMd(md) {
 }
 function renderMd(md, tab) {
   const doc = document.getElementById("doc");
+  if (tab === "log") { renderLog(); return; }
   const { pre, secs } = splitMd(md);
   const keep = h => tab === "all" ? true
     : tab === "pcb" ? /三、/.test(h)
@@ -1095,7 +1080,7 @@ const SERVED = location.protocol.indexOf("http") === 0;
   if (!SERVED) { el.innerHTML = '<span class="dot"></span>本地规则模式 · 无后端'; el.title = "双击 HTML 打开时无法调用后端"; return; }
   renderHist();
   try {
-    const savedDoc = localStorage.getItem(DOC_KEY);
+    const savedDoc = localStorage.getItem(docKey());
     if (savedDoc) { LAST_MD = savedDoc; renderMd(savedDoc, "all"); }
   } catch (e) {}
 
@@ -1371,21 +1356,21 @@ function closeModal() {
   const m = document.getElementById("modal");
   if (m) { m.hidden = true; m.dataset.which = ""; }
 }
-function showTaskView() {
-  const v = document.getElementById("viewTask");
-  if (!v) return;
-  v.hidden = false;
-  renderPheromone(document.getElementById("viewBody"));
-}
-function hideTaskView() {
-  const v = document.getElementById("viewTask");
-  if (v) v.hidden = true;
-}
+function showTaskView() { /* 任务改成弹窗了，这里留空以兼容旧调用 */ }
+function hideTaskView() { /* 同上 */ }
 function renderPanel(which) {
   if (!which) { closeModal(); hideTaskView(); return; }
-  if (which === "tasks" || which === "ph") { closeModal(); return showTaskView(); }
+  if (which === "tasks" || which === "ph") {
+    hideTaskView(); return renderTasks(openModal("任务", "tasks"));
+  }
   if (which === "tools") { hideTaskView(); return renderTools(openModal("工具 · Skill · MCP · CLI", "tools")); }
   if (which === "keys") { hideTaskView(); return renderKeys(openModal("我的 API Key", "keys")); }
+  if (which === "log") {          // 日志不是弹窗，是切产物栏的页签
+    closeModal();
+    const t = document.querySelector('.tab[data-tab="log"]');
+    if (t) t.click(); else renderLog();
+    return;
+  }
   closeModal(); hideTaskView();
 }
 
@@ -1400,13 +1385,7 @@ function renderPanel(which) {
       if (e.key === "Escape") { closeModal(); hideTaskView(); }
     });
   }
-  const b = document.getElementById("viewBack");
-  if (b) b.onclick = () => {
-    hideTaskView();
-    document.querySelectorAll(".rail .ri").forEach(x => x.classList.remove("on"));
-  };
-  const r = document.getElementById("viewRefresh");
-  if (r) r.onclick = () => renderPheromone(document.getElementById("viewBody"));
+
 })();
 
 
@@ -1506,97 +1485,225 @@ async function renderTools(box) {
 }
 
 /* 任务板：这是"切换另一个界面"，不是弹窗 */
-async function renderPheromone(box) {
+/* ══ 申请确认弹窗：模型想跟另一个模型直接对话，必须你点头 ══ */
+let ASKED = {};
+function showConfirm(x) {
+  const m = document.getElementById("confirm");
+  const b = document.getElementById("confirmBody");
+  if (!m || !b) return;
+  const LAB = { guide: "指导模型", executor: "执行模型",
+                checker: "检查模型", optimizer: "优化模型" };
+  b.innerHTML = `
+    <p style="margin:0 0 8px">
+      <b>${esc(LAB[x.from] || x.from)}</b> 想找
+      <b>${esc(LAB[x.to] || x.to)}</b> 问一句：
+    </p>
+    <div class="pcard"><div class="pb">${esc(x.summary || "")}</div></div>
+    <p class="hint">批准后它才会把全文交给对方；不批准，对方连这条申请都看不到。</p>
+    <div style="display:flex;gap:8px;margin-top:10px">
+      <button class="mini" id="cfOk">批准</button>
+      <button class="mini" id="cfNo">驳回</button>
+      <span class="hint" id="cfMsg" style="align-self:center"></span>
+    </div>`;
+  m.hidden = false;
+  const close = () => { m.hidden = true; };
+  b.querySelector("#cfOk").onclick = async () => {
+    const r = await (await fetch("/api/pheromone/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task: CUR_TASK, id: x.id, ok: true })
+    })).json();
+    b.querySelector("#cfMsg").textContent = r.ok ? "已批准" : (r.error || "失败");
+    setTimeout(close, 500);
+  };
+  b.querySelector("#cfNo").onclick = async () => {
+    await fetch("/api/pheromone/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task: CUR_TASK, id: x.id, ok: false })
+    });
+    b.querySelector("#cfMsg").textContent = "已驳回";
+    setTimeout(close, 500);
+  };
+  const xb = document.getElementById("confirmX");
+  if (xb) xb.onclick = close;
+}
+
+async function pollPending() {
+  if (!CUR_TASK) return;
+  try {
+    const d = await (await fetch("/api/log?task=" + encodeURIComponent(CUR_TASK))).json();
+    const pend = (d.pending || []).filter(x => x.kind === "consult" && !ASKED[x.id]);
+    if (!pend.length) return;
+    const x = pend[0];
+    ASKED[x.id] = 1;
+    showConfirm(x);
+  } catch (e) {}
+}
+
+/* ══ 任务弹窗：列表 + 新建（含工作空间） ══ */
+async function renderTasks(box) {
   if (!box) return;
   box.innerHTML = `<p class="hint">加载中…</p>`;
-  const sub = document.getElementById("viewSub");
   try {
     const d = await (await fetch("/api/pheromone")).json();
-    const latest = d.latest;
-    if (!latest) {
-      box.innerHTML = `<div class="empty" style="height:60%"><div>
-        <h3>还没有任务板</h3>
-        <p>说一句需求就会开一块板子 —— 四个模型靠它交接</p></div></div>`;
-      if (sub) sub.textContent = "";
-      return;
-    }
-    const tid = latest.task_id;
-    const full = await (await fetch("/api/pheromone?task=" + encodeURIComponent(tid))).json();
-    if (sub) sub.textContent = tid + " · " + (full.board || []).length + " 条痕迹";
-    const KIND = { requirement: "用户原话", spec: "规格", decision: "决策",
-      assumption: "假设", artifact: "产物", gate_result: "判据结果",
-      verdict: "审查结论", lesson: "经验", tool_gap: "缺工具",
-      consult: "跨角色提问", consult_reply: "回答" };
-    const items = (full.board || []).slice().reverse().slice(0, 20).map(x => `
-      <div class="pcard${x.status === "pending" ? " pend" : ""}">
-        <div class="ph">
-          <span class="tag ${x.status === "pending" ? "no" : "ok"}">${esc(KIND[x.kind] || x.kind)}</span>
-          <span>${esc(x.from)} → ${esc(x.to || "所有下游")}</span>
-          <span>可信度 ${x.confidence}</span>
-          ${x.status === "pending" ? `<b>待你批准</b>` : ""}
-          <span class="grow"></span>
-          <span>${esc(x.id)}</span>
+    const ts = d.tasks || [];
+    const ws = localStorage.getItem("forge_last_ws") || "";
+    const rows = ts.map(t => `
+      <div class="row" style="align-items:flex-start">
+        <div class="grow" style="min-width:0">
+          <div class="nm">${esc(t.title || t.id)}${t.id === CUR_TASK ? ` <span class="tag ok">当前</span>` : ""}</div>
+          <div class="muted" style="font-size:11px">
+            ${t.workspace ? "📁 " + esc(t.workspace) : "（未设工作空间）"}
+            · ${t.n} 条痕迹 · ${esc(t.status)}
+            ${t.pending ? ` · <b>${t.pending} 待批</b>` : ""}
+          </div>
         </div>
-        <div class="pb">${esc(x.summary || "")}</div>
-        ${x.status === "pending"
-          ? `<div style="margin-top:6px">
-               <button class="mini" data-ap="${esc(x.id)}">批准</button>
-               <button class="mini" data-rj="${esc(x.id)}">驳回</button></div>` : ""}
-      </div>`).join("") || `<p class="hint">板子还是空的。</p>`;
-    const gates = Object.entries(latest.contracts || {}).map(([r, g]) =>
-      `<span class="tag ${g.ok ? "ok" : "no"}">${r}：${g.ok ? "可开工" : "缺 " + (g.missing || []).join("/")}</span>`
-    ).join(" ");
+        <button class="mini" data-open="${esc(t.id)}">打开</button>
+      </div>`).join("") || `<p class="hint">还没有任务 —— 在上面建一个。</p>`;
     box.innerHTML = `
       <p class="hint" style="margin:0 0 10px">
-        <b>模型之间不说话</b>，靠这块板交接：上游留结构化痕迹，下游只读它需要的那几条。
-        上游一变，依赖它的痕迹就<b>蒸发</b> —— 这样不会拿着过期规格干活。
+        一个任务 = <b>一个工作空间（文件夹）+ 一段对话 + 一份产物</b>。
+        不同任务的对话和产物是分开的，互不干扰。
       </p>
-      <div style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap">
-        <span class="tag">交接契约</span>${gates}</div>
-      <div style="display:grid;gap:8px">${items}</div>
-      <div class="sec" style="margin-top:16px"><div class="sec-h">让两个角色对话（须你批准）</div>
+      <div class="sec"><div class="sec-h">新建任务</div>
         <div class="row">
-          <select id="phFrom" class="rolesel"><option value="checker">检查模型</option>
-            <option value="optimizer">优化模型</option><option value="guide">指导模型</option></select>
-          <span>问</span>
-          <select id="phTo" class="rolesel"><option value="guide">指导模型</option>
-            <option value="checker">检查模型</option><option value="optimizer">优化模型</option></select>
-          <input type="text" id="phQ" placeholder="要问什么" style="flex:1;min-width:200px">
-          <button class="mini" id="phAsk">申请</button>
-          <span class="hint" id="phMsg"></span>
+          <input type="text" id="ntTitle" placeholder="任务名，如：LDO 供电板"
+                 style="flex:1;min-width:200px">
         </div>
+        <div class="row">
+          <input type="text" id="ntWs" placeholder="工作空间：文件夹绝对路径，如 E:/projects/ldo"
+                 value="${esc(ws)}" style="flex:1;min-width:260px">
+          <button class="mini" id="ntPick">选文件夹</button>
+          <button class="mini" id="ntNew">创建</button>
+          <span class="hint" id="ntMsg"></span>
+        </div>
+      </div>
+      <div class="sec"><div class="sec-h">全部任务 <span class="tag">${ts.length}</span></div>
+        ${rows}
       </div>`;
-    box.querySelectorAll("[data-ap]").forEach(b => b.onclick = async () => {
-      await fetch("/api/pheromone/approve", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task: tid, id: b.dataset.ap, ok: true })
-      });
-      renderPheromone(box);
+    box.querySelectorAll("[data-open]").forEach(b => b.onclick = () => {
+      switchTask(b.dataset.open);
     });
-    box.querySelectorAll("[data-rj]").forEach(b => b.onclick = async () => {
-      await fetch("/api/pheromone/approve", {
+    const pick = box.querySelector("#ntPick");
+    if (pick) pick.onclick = async () => {
+      pick.textContent = "等对话框…";
+      const r = await (await fetch("/api/pickfolder", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task: tid, id: b.dataset.rj, ok: false })
-      });
-      renderPheromone(box);
-    });
-    box.querySelector("#phAsk").onclick = async () => {
-      const r = await (await fetch("/api/pheromone/consult", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          task: tid, from: box.querySelector("#phFrom").value,
-          to: box.querySelector("#phTo").value, question: box.querySelector("#phQ").value
-        })
+        body: JSON.stringify({ prompt: "选择这个任务的工作空间" })
       })).json();
-      box.querySelector("#phMsg").textContent = r.ok === false
-        ? (r.error || "失败") : "已提交 —— 你在上面点「批准」，对方才看得到";
-      if (r.id) setTimeout(() => renderPheromone(box), 600);
+      pick.textContent = "选文件夹";
+      if (r.ok) box.querySelector("#ntWs").value = r.path;
+      else box.querySelector("#ntMsg").textContent = r.error || "没选";
+    };
+    const mk = box.querySelector("#ntNew");
+    if (mk) mk.onclick = async () => {
+      const title = box.querySelector("#ntTitle").value.trim();
+      const workspace = box.querySelector("#ntWs").value.trim();
+      if (!title) { box.querySelector("#ntMsg").textContent = "先给任务起个名字"; return; }
+      mk.disabled = true;
+      const r = await (await fetch("/api/tasks/new", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, workspace })
+      })).json();
+      mk.disabled = false;
+      if (r.ok) {
+        localStorage.setItem("forge_last_ws", workspace);
+        switchTask(r.task_id);
+      } else {
+        box.querySelector("#ntMsg").textContent = r.error || "创建失败";
+      }
     };
   } catch (e) {
-    box.innerHTML = `<p class="hint">读取失败：${esc(String(e.message || e))}</p>`;
+    box.innerHTML = `<p class="hint">读任务失败：${esc(String(e.message || e))}</p>`;
   }
 }
 
+/* 切换任务：换对话、换产物（各自独立的 localStorage 分区） */
+function switchTask(id) {
+  CUR_TASK = id || "";
+  loadHist();
+  msgs.innerHTML = "";
+  if (WELCOME_HTML) msgs.insertAdjacentHTML("beforeend", WELCOME_HTML);
+  renderHist();
+  const saved = localStorage.getItem(docKey());
+  LAST_MD = saved || "";
+  if (LAST_MD) renderMd(LAST_MD, TAB);
+  else document.getElementById("doc").innerHTML =
+    `<div class="empty"><div><h3>还没有产物</h3><p>说需求，出稿后这里会有文档</p></div></div>`;
+  closeModal();
+  loadTasks();
+  const inp = document.getElementById("input");
+  if (inp) inp.focus();
+}
+
+/* ══ 产物栏 · 日志页：四个模型各一条概括，点开看详情 ══ */
+async function renderLog() {
+  const doc = document.getElementById("doc");
+  doc.innerHTML = `<p class="hint">加载日志…</p>`;
+  try {
+    const q = CUR_TASK ? "?task=" + encodeURIComponent(CUR_TASK) : "";
+    const d = await (await fetch("/api/log" + q)).json();
+    const meta = d.meta || {};
+    const roles = d.roles || [];
+    const pend = d.pending || [];
+    const pendHtml = pend.length ? `<div class="warnbox">
+        <b>有 ${pend.length} 条申请等你批</b> —— 模型之间想直接对话，需要你点头。
+        <div style="margin-top:6px;display:grid;gap:6px">${pend.map(x => `
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span class="tag">${esc(x.from)} → ${esc(x.to)}</span>
+            <span class="grow">${esc(x.summary || "")}</span>
+            <button class="mini" data-ap="${esc(x.id)}">批准</button>
+            <button class="mini" data-rj="${esc(x.id)}">驳回</button>
+          </div>`).join("")}</div></div>` : "";
+    const KIND = { meta: "元信息", requirement: "用户原话", spec: "规格", decision: "决策",
+      assumption: "假设", artifact: "产物", gate_result: "判据结果", verdict: "审查结论",
+      lesson: "经验", tool_gap: "缺工具", consult: "跨角色申请", consult_reply: "回答" };
+    const cards = roles.map(r => {
+      const empty = !r.runs && !r.traces.length;
+      return `<div class="pcard" style="${empty ? "opacity:.55" : ""}">
+        <div class="ph">
+          <span class="tag ${empty ? "" : "ok"}">${esc(r.label)}</span>
+          <b style="color:var(--ink);font-weight:500">${esc(r.headline)}</b>
+          <span class="grow"></span>
+          <span>${r.runs} 次 · ${r.tokens} tokens · ¥${Number(r.cost).toFixed(4)}</span>
+        </div>
+        ${empty ? "" : `
+        <details class="think" style="margin-top:6px">
+          <summary>详情（工具 / 痕迹 / 交接 / 申请）</summary>
+          <ul class="stages">
+            <li><span>调用的工具</span><b>${r.tools.length ? esc(r.tools.join("、")) : "无"}</b></li>
+            <li><span>留下的信息素痕迹</span><b>${r.traces.length} 条</b></li>
+            ${r.traces.map(x => `<li style="padding-left:14px"><span>[${esc(KIND[x.kind] || x.kind)}] ${esc(x.summary || "")}</span>
+              <b>${esc(x.id)} · 可信度 ${x.confidence}</b></li>`).join("")}
+            <li><span>交接的文件</span><b>${r.handoff.length ? esc(r.handoff.map(h => h.summary).join("；")) : "无"}</b></li>
+            <li><span>提出的申请</span><b>${r.requests.length ? esc(r.requests.map(q => q.from + "→" + q.to + "：" + (q.status === "pending" ? "待批" : q.status)).join("；")) : "无"}</b></li>
+          </ul>
+        </details>`}
+      </div>`;
+    }).join("");
+    doc.innerHTML = `
+      <h2 class="reveal"><span class="n">§</span>工作日志 · ${esc(meta.title || d.task_id || "当前任务")}</h2>
+      <p class="hint">${meta.workspace ? "工作空间：" + esc(meta.workspace) + " · " : ""}
+        每个模型自己声明做了什么；点「详情」看它调了什么工具、留了什么痕迹、交接了什么。</p>
+      ${pendHtml}
+      <div style="display:grid;gap:10px;margin-top:10px">${cards || `<p class="hint">这个任务还没有日志。</p>`}</div>`;
+    doc.querySelectorAll("[data-ap]").forEach(b => b.onclick = async () => {
+      await fetch("/api/pheromone/approve", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: CUR_TASK || d.task_id, id: b.dataset.ap, ok: true })
+      });
+      renderLog();
+    });
+    doc.querySelectorAll("[data-rj]").forEach(b => b.onclick = async () => {
+      await fetch("/api/pheromone/approve", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: CUR_TASK || d.task_id, id: b.dataset.rj, ok: false })
+      });
+      renderLog();
+    });
+  } catch (e) {
+    doc.innerHTML = `<p class="hint">读日志失败：${esc(String(e.message || e))}</p>`;
+  }
+}
 
 async function apiClarify(message, model) {
   const r = await fetch("/api/clarify", {
@@ -1749,7 +1856,7 @@ function noteTask(d) {
 function showDoc(d, bubble) {
   noteTask(d);
   LAST_MD = d.md || "";
-  try { localStorage.setItem(DOC_KEY, LAST_MD.slice(0, 20000)); } catch (e) {}
+  try { localStorage.setItem(docKey(), LAST_MD.slice(0, 20000)); } catch (e) {}
   pushHist("forge", `已生成 ${LAST_MD.split("\n").length} 行 · ${d.elapsed_ms}ms · `
     + `¥${Number((d.usage || {}).cost_cny || 0).toFixed(4)}`
     + (d.kb_gap ? " · 证据不足" : " · 引用通过"));
@@ -2062,7 +2169,7 @@ async function discussNext(req, slots, qa, round, bubble, model) {
 async function apiAudit(md, message, model) {
   const r = await fetch("/api/audit", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(withConn({ md, message, model: model || "" }))
+    body: JSON.stringify(withConn({ md, message, model: model || "", task: CUR_TASK }))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -2079,7 +2186,7 @@ async function apiDaily() {
 async function apiOptimize() {
   const r = await fetch("/api/optimize", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(withConn({}))
+    body: JSON.stringify(withConn({ task: CUR_TASK }))
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
@@ -2228,6 +2335,8 @@ function attachClear() {
 document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
   document.querySelectorAll(".tab").forEach(x => x.classList.remove("on"));
   t.classList.add("on"); TAB = t.dataset.tab;
+  // ★ 日志页不依赖有没有出稿 —— 它是"四个模型干了什么"，跟文档无关
+  if (TAB === "log") { renderLog(); return; }
   if (LAST_MD) renderMd(LAST_MD, TAB); else if (CURRENT) renderDoc(CURRENT);
 });
 

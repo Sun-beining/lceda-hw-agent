@@ -86,6 +86,7 @@ CONTRACTS: Dict[str, Dict[str, List[str]]] = {
 
 # 每种信息素的"下游该怎么读" —— 写进 prompt，让模型知道哪些字段是给它用的
 KIND_DOC = {
+    "meta": "任务元信息：标题 / 工作空间（文件夹）/ 创建时间",
     "requirement": "用户原话：**未加工输入**，不是可执行规格（别拿它当 spec 开工）",
     "spec": "可执行规格：每个参数都已定值，未定的不许出现（要写进 open_risks）",
     "decision": "决策：谁定的（user/ai）、依据、代价、可否推翻",
@@ -105,10 +106,19 @@ def _task_path(task_id: str) -> Path:
     return ROOT / ("%s.jsonl" % task_id)
 
 
-def new_task(requirement: str = "") -> str:
-    """开一个新任务板。任务号带时间戳，便于按时间归档与蒸发。"""
+def new_task(requirement: str = "", workspace: str = "", title: str = "") -> str:
+    """开一个新任务板。任务号带时间戳，便于按时间归档与蒸发。
+
+    ★ 2026-12-09 加 workspace：用户要求「新建任务时选择工作空间（就是文件夹）」。
+      任务 = 一个文件夹 + 一段对话 + 一份产物。文件夹先只记路径（产物落盘下一步做）。
+    """
     tid = "T-%s-%s" % (time.strftime("%m%d%H%M"), uuid.uuid4().hex[:4])
     _task_path(tid).touch()
+    leave(tid, "user", "meta",
+          {"title": (title or requirement or "未命名任务")[:80],
+           "workspace": workspace or "",
+           "created": round(time.time(), 2)},
+          summary=(title or requirement or "未命名任务")[:60], confidence=1.0)
     if requirement:
         # ★ 用户原话是 `requirement` 不是 `spec`：
         #   前者是**未加工输入**，后者是**可执行规格**（每个参数都定值了）。
@@ -116,6 +126,24 @@ def new_task(requirement: str = "") -> str:
         leave(tid, "user", "requirement", {"raw": requirement},
               summary="用户需求原话", confidence=1.0)
     return tid
+
+
+def meta(task_id: str) -> Dict[str, Any]:
+    """任务的标题 / 工作空间 / 创建时间。"""
+    for it in _load(task_id):
+        if it["kind"] == "meta":
+            return it.get("payload") or {}
+    return {}
+
+
+def set_workspace(task_id: str, workspace: str) -> Dict[str, Any]:
+    items = _load(task_id)
+    for it in items:
+        if it["kind"] == "meta":
+            it["payload"]["workspace"] = workspace
+            _save(task_id, items)
+            return {"ok": True, "task_id": task_id, "workspace": workspace}
+    return {"ok": False, "error": "这个任务没有 meta"}
 
 
 def _next_id(task_id: str) -> str:
@@ -330,15 +358,16 @@ def task_index(limit: int = 30) -> List[Dict[str, Any]]:
         items = _load(tid)
         if not items:
             continue
+        m = next((x for x in items if x["kind"] == "meta"), {})
+        mp = (m.get("payload") or {}) if m else {}
         req = next((x for x in items if x["kind"] == "requirement"), None)
-        title = ""
-        if req:
+        title = mp.get("title") or ""
+        if not title and req:
             title = str((req.get("payload") or {}).get("raw") or req.get("summary") or "")
         if not title:
             title = next((x.get("summary") or "" for x in items if x.get("summary")), tid)
         kinds = {x["kind"] for x in items}
         pend = sum(1 for x in items if x["status"] == "pending")
-        # 状态：有 verdict 且 pass ⇒ 通过；有 verdict 非 pass ⇒ 待返修；否则进行中
         verdict = next((x for x in reversed(items) if x["kind"] == "verdict"), None)
         if verdict:
             st = "通过" if (verdict.get("payload") or {}).get("verdict") == "pass" else "待返修"
@@ -348,6 +377,8 @@ def task_index(limit: int = 30) -> List[Dict[str, Any]]:
             st = "进行中"
         out.append({"id": tid, "title": title[:60], "n": len(items),
                     "status": st, "pending": pend,
+                    "workspace": mp.get("workspace") or "",
+                    "created": mp.get("created") or 0,
                     "ts": items[-1].get("ts") or 0,
-                    "roles": sorted({x["from"] for x in items})})
+                    "roles": sorted({x["from"] for x in items if x["from"] != "user"})})
     return out

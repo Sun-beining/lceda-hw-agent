@@ -624,9 +624,10 @@ sv.pheromone.ROOT = __import__("pathlib").Path(_phdir) / "pheromone"
 ph = sv.pheromone
 
 _t = ph.new_task("做一个 5V 转 3.3V LDO 板")
-ok("开任务板 + 用户原话记为 requirement",
-   [x["kind"] for x in ph.board(_t)] == ["requirement"],
-   [x["kind"] for x in ph.board(_t)])
+_kinds = [x["kind"] for x in ph.board(_t) if x["kind"] != "meta"]
+ok("开任务板 + 用户原话记为 requirement", _kinds == ["requirement"], _kinds)
+ok("任务带 meta（标题/工作空间）",
+   ph.meta(_t).get("title", "") != "" and "workspace" in ph.meta(_t), ph.meta(_t))
 
 # ★ 开工闸门：只有 requirement 时，执行模型不许开工
 _g = ph.check_contract(_t, "executor")
@@ -644,7 +645,7 @@ ok("检查模型仍被拦住（缺 artifact）",
 _r = ph.revoke(_t, _s["id"], "用户改了层数")
 ok("撤销 spec → 依赖它的 decision 一起蒸发",
    _r["evaporated"] == [_d["id"]] and
-   [x["kind"] for x in ph.board(_t)] == ["requirement"], _r)
+   [x["kind"] for x in ph.board(_t) if x["kind"] != "meta"] == ["requirement"], _r)
 ok("蒸发后执行模型又开不了工", ph.check_contract(_t, "executor")["ok"] is False)
 
 # ★ digest 只给这个角色需要的

@@ -24,6 +24,8 @@ import inspect
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -128,10 +130,44 @@ ALERT_RULES = [
 
 def _record(kind: str, ms: int, ok: bool = True, tokens: int = 0, cost: float = 0.0,
             cite_ok: Optional[bool] = None, model: str = "", err: str = "",
-            first_pass: Optional[bool] = None) -> None:
-    ACTIVITY.append({"ts": round(time.time(), 1), "kind": kind, "ms": ms, "ok": ok,
-                     "tokens": tokens, "cost": cost, "cite_ok": cite_ok,
-                     "model": model, "err": err, "first_pass": first_pass})
+            first_pass: Optional[bool] = None, task_id: str = "", role: str = "",
+            headline: str = "") -> None:
+    """记一条活动。task_id/role/headline 是给"工作日志"用的 ——
+    ★ 日志必须**归属到任务**，否则四个模型的记录会糊成一锅（用户 2026-12-09 指出）。"""
+    tools = [c.get("name") for c in CALLS if c.get("kind") == "tool"]
+    item = {"ts": round(time.time(), 1), "kind": kind, "ms": ms, "ok": ok,
+            "tokens": tokens, "cost": cost, "cite_ok": cite_ok,
+            "model": model, "err": err, "first_pass": first_pass,
+            "task_id": task_id, "role": role, "headline": headline,
+            "tools": tools}
+    ACTIVITY.append(item)
+    # ★ 落盘：日志不能重启就没（否则"工作日志"不可信）
+    try:
+        p = memory.ROOT / "activity.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
+def load_activity(limit: int = 800) -> int:
+    """启动时把历史活动读回内存（只保留最近 limit 条）。"""
+    p = memory.ROOT / "activity.jsonl"
+    if not p.is_file():
+        return 0
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()[-limit:]
+    except Exception:                                     # noqa: BLE001
+        return 0
+    n = 0
+    for line in lines:
+        try:
+            ACTIVITY.append(json.loads(line))
+            n += 1
+        except Exception:                                 # noqa: BLE001
+            continue
+    return n
 
 
 def watch_metrics(window: int = 20) -> Dict[str, Any]:
@@ -191,6 +227,88 @@ def registry_payload() -> Dict[str, Any]:
 
 
 # ── 定时任务（用户 2026-12-09：要有定时任务功能）────────────────
+ROLE_LABEL = {"guide": "指导模型", "executor": "执行模型",
+              "checker": "检查模型", "optimizer": "优化模型"}
+
+
+def pick_folder(prompt: str = "选择工作空间") -> Dict[str, Any]:
+    """弹一个**系统原生的选文件夹对话框**（Windows）。
+
+    ★ 为什么值得做：浏览器给不了绝对路径（webkitdirectory 只给相对路径），
+      而这个 agent 跑在本机 —— 那就用本机的方式解决，别让用户手打路径。
+      这就是"是个软件不是网页"的一个具体差别。
+    """
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+        "$d.Description = '%s';"
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+        " { Write-Output $d.SelectedPath }" % prompt.replace("'", "''")
+    )
+    exe = "pwsh" if shutil.which("pwsh") else "powershell"
+    try:
+        r = subprocess.run([exe, "-NoProfile", "-STA", "-Command", ps],
+                           capture_output=True, timeout=180, text=True,
+                           encoding="utf-8", errors="replace")
+        out = (r.stdout or "").strip().splitlines()
+        path = out[-1].strip() if out else ""
+        if not path:
+            return {"ok": False, "error": "没选（或对话框被关掉）"}
+        return {"ok": True, "path": path}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "对话框超时（180s）"}
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+
+def log_for(task_id: str) -> Dict[str, Any]:
+    """某个任务的**工作日志**：四个角色各一条概括 + 可展开的详情。
+
+    ★ 用户要求（2026-12-09）：「四个模型的工作日志也应该分属于不同的任务，
+      可以在产物栏内看到日志，内部能看到四个模型自己声明的工作情况非常简短的概括，
+      点进去会弹出详细的情况（调用了什么工具、留下了什么信息素痕迹、
+      交接了什么文件、提出了什么申请）」
+
+    所以这里刻意分两层：
+      headline  —— 一句话，给"扫一眼"
+      traces / tools / handoff / requests —— 给"点开看"
+    """
+    items = pheromone.board(task_id, include_pending=True)
+    acts = [a for a in ACTIVITY if a.get("task_id") == task_id]
+    roles = []
+    for role in pheromone.ROLES:
+        traces = [x for x in items if x["from"] == role]
+        mine = [a for a in acts if a.get("role") == role]
+        reqs = [x for x in items if x["kind"] == "consult" and x["to"] == role]
+        if mine:
+            headline = mine[-1].get("headline") or "（无概括）"
+        elif traces:
+            headline = "%d 条痕迹" % len(traces)
+        else:
+            headline = "还没干活"
+        roles.append({
+            "role": role, "label": ROLE_LABEL[role],
+            "headline": headline,
+            "runs": len(mine),
+            "ms": sum(a["ms"] for a in mine),
+            "tokens": sum(a.get("tokens") or 0 for a in mine),
+            "cost": round(sum(a.get("cost") or 0 for a in mine), 6),
+            "tools": sorted({t for a in mine for t in (a.get("tools") or []) if t}),
+            "traces": [{"id": x["id"], "kind": x["kind"], "summary": x["summary"],
+                        "confidence": x["confidence"], "status": x["status"]}
+                       for x in traces],
+            "handoff": [{"id": x["id"], "kind": x["kind"], "summary": x["summary"]}
+                        for x in traces if x["kind"] in ("artifact", "gate_result")],
+            "requests": [{"id": x["id"], "from": x["from"], "to": x["to"],
+                          "summary": x["summary"], "status": x["status"]}
+                         for x in reqs],
+        })
+    return {"task_id": task_id, "meta": pheromone.meta(task_id), "roles": roles,
+            "pending": [{"id": x["id"], "from": x["from"], "to": x["to"],
+                         "kind": x["kind"], "summary": x["summary"]}
+                        for x in items if x["status"] == "pending"]}
+
+
 def watch_tick(now: Optional[float] = None) -> List[Dict[str, Any]]:
     """跑一轮检查。命中规则就记一条告警（带冷却，避免刷屏）。"""
     now = now or time.time()
@@ -937,7 +1055,10 @@ def audit(md: str, message: str, model: str = "", cross: bool = True,
     _u = _total_usage()
     _record("audit", int((time.time() - t0) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used,
-            first_pass=(rep["verdict"] == "pass"))
+            first_pass=(rep["verdict"] == "pass"), task_id=task_id, role="checker",
+            headline="%s · 意见 %d 条（high %d）"
+                     % (rep["verdict"], len(rep["issues"]),
+                        sum(1 for i in rep["issues"] if i["severity"] == "high")))
     # ★ 交接：留下 verdict（优化模型靠它知道哪里常红）
     if task_id:
         try:
@@ -1028,7 +1149,9 @@ def optimize(window: int = 12, model: str = "", task_id: str = "") -> Dict:
         pass
     _u = _total_usage()
     _record("optimize", int((time.time() - t0) * 1000), True,
-            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used,
+            task_id=task_id, role="optimizer",
+            headline="建议 %d 条" % len(rep["suggestions"]))
     # ★ 交接：留下 lesson（下次同类问题可以直接查）
     if task_id and rep["suggestions"]:
         try:
@@ -1839,7 +1962,9 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
         stages.append(_stage("出稿闸门：发现 %d 项未拍板 → 转追问" % len(pend), time.time()))
         _u = _total_usage()
         _record("ask", int((time.time() - t_all) * 1000), True,
-                _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
+                _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used,
+                task_id=task_id, role="guide",
+                headline="转追问 %d 条（草稿 %d 字）" % (len(pend), len(md)))
         return {"kind": "ask", "questions": _pend_to_questions(pend),
                 "dynamic": True, "fallback": False,
                 "reason": "还有 %d 项没拍板 —— 先定完再出终稿，别让执行模型自己猜。" % len(pend),
@@ -1851,7 +1976,9 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     _u = _total_usage()
     _record("ask", int((time.time() - t_all) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
-            cite_ok=c.ok, model=used)
+            cite_ok=c.ok, model=used, task_id=task_id, role="guide",
+            headline="出稿 %d 字 · 引用 %d%% · 计算器 %d 次"
+                     % (len(md), round((c.ratio or 0) * 100), len(calc_rows)))
     # ★ 交接：按契约留下 spec + decision（下游只读这些，不读我的思考过程）
     _left = _leave_guide_traces(task_id, message, slots, md)
     if _left and "spec" in _left:
@@ -1984,6 +2111,16 @@ class Handler(BaseHTTPRequestHandler):
                              "随请求发给本地服务，服务端**不落盘**；"
                              "关掉页面/清缓存就没了。",
             })
+        elif p == "/api/log":
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            tid = ""
+            for kv in q.split("&"):
+                if kv.startswith("task="):
+                    tid = urllib.request.unquote(kv.split("=", 1)[1])
+            if not tid:
+                ts = pheromone.tasks()
+                tid = ts[0] if ts else ""
+            self._json(log_for(tid) if tid else {"roles": [], "pending": []})
         elif p == "/api/registry":
             self._json(registry_payload())
         else:
@@ -1996,6 +2133,7 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/tools/draft", "/api/tools/install", "/api/cycle",
                          "/api/pheromone/approve", "/api/pheromone/consult",
                          "/api/pheromone/reply", "/api/pheromone/revoke",
+                         "/api/tasks/new", "/api/tasks/workspace", "/api/pickfolder", "/api/pickfolder",
                          "/api/registry/upsert",
                          "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
@@ -2017,6 +2155,7 @@ class Handler(BaseHTTPRequestHandler):
         _NO_MSG = ("/api/optimize", "/api/pref", "/api/tools/draft", "/api/tools/install",
                    "/api/pheromone/approve", "/api/pheromone/consult",
                    "/api/pheromone/reply", "/api/pheromone/revoke",
+                   "/api/tasks/new", "/api/tasks/workspace", "/api/pickfolder",
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
                    "/api/keytest",
                    "/api/watch/start", "/api/watch/stop", "/api/watch/report")
@@ -2047,10 +2186,30 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(audit(body.get("md") or "", body.get("message") or "",
                                  body.get("model") or "",
                                  cross=bool(body.get("cross", True)),
-                                 cross_model=body.get("cross_model") or ""))
+                                 cross_model=body.get("cross_model") or "",
+                                 task_id=body.get("task") or ""))
                 return
             if route == "/api/optimize":
-                self._json(optimize(int(body.get("window") or 12), body.get("model") or ""))
+                self._json(optimize(int(body.get("window") or 12), body.get("model") or "",
+                                    task_id=body.get("task") or ""))
+                return
+            if route == "/api/pickfolder":
+                self._json(pick_folder(body.get("prompt") or "选择工作空间"))
+                return
+            if route == "/api/pickfolder":
+                self._json(pick_folder(body.get("prompt") or "选择工作空间"))
+                return
+            if route == "/api/tasks/new":
+                # 新建任务：标题 + 工作空间（文件夹）
+                tid = pheromone.new_task(body.get("requirement") or "",
+                                         body.get("workspace") or "",
+                                         body.get("title") or "")
+                self._json({"ok": True, "task_id": tid,
+                            "meta": pheromone.meta(tid)})
+                return
+            if route == "/api/tasks/workspace":
+                self._json(pheromone.set_workspace(body.get("task") or "",
+                                                   body.get("workspace") or ""))
                 return
             if route == "/api/keytest":
                 self._json(keytest(body.get("provider") or "",
@@ -2153,6 +2312,8 @@ def main(argv=None) -> int:
           % (len(kb.load()), len(calc.ALL), "有" if _env("DEEPSEEK_API_KEY") else "无（将降级）"))
     print("  记忆：%s" % memory.stats())
     watch_start(300)
+    _n = load_activity()
+    print("  工作日志：读回 %d 条历史活动" % _n)
     print("  监控：已启动（每 300s 巡检一次；POST /api/watch/report 出日报）")
     try:
         srv.serve_forever()
