@@ -191,165 +191,6 @@ def registry_payload() -> Dict[str, Any]:
 
 
 # ── 定时任务（用户 2026-12-09：要有定时任务功能）────────────────
-SCHED_FILE_NAME = "schedules.json"
-SCHED: Dict[str, Any] = {"running": False, "items": [], "ticks": 0,
-                         "last": None, "_thread": None}
-
-
-def _sched_path() -> Path:
-    return memory.ROOT / SCHED_FILE_NAME
-
-
-def sched_load() -> List[Dict[str, Any]]:
-    p = _sched_path()
-    if not p.is_file():
-        return []
-    try:
-        SCHED["items"] = json.loads(p.read_text(encoding="utf-8")).get("items") or []
-    except Exception:                                     # noqa: BLE001
-        SCHED["items"] = []
-    return SCHED["items"]
-
-
-def sched_save() -> None:
-    p = _sched_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"items": SCHED["items"]}, ensure_ascii=False, indent=1),
-                 encoding="utf-8")
-
-
-def sched_add(name: str, every_min: int, prompt: str, slots: Optional[Dict] = None,
-              do_tool: bool = True) -> Dict[str, Any]:
-    """加一条定时任务。every_min 是最小粒度（不做 cron 表达式 —— 够用且不容易写错）。"""
-    if not (prompt or "").strip():
-        return {"ok": False, "error": "prompt 不能为空"}
-    # ★ 别写 `every_min or 60`：传 0 会被吞成 60。0 应该夹到 1（用户想"每分钟"）
-    every_min = 60 if every_min in (None, "") else max(1, int(every_min))
-    it = {"id": "S-%s" % uuid.uuid4().hex[:6], "name": (name or prompt)[:40],
-          "every_min": every_min, "prompt": prompt[:800], "slots": slots or {},
-          "do_tool": bool(do_tool), "enabled": True,
-          "created": round(time.time(), 2), "last_run": 0, "runs": 0,
-          "last_result": ""}
-    SCHED["items"].append(it)
-    sched_save()
-    return {"ok": True, "item": it}
-
-
-def sched_toggle(sid: str, enabled: bool) -> Dict[str, Any]:
-    for it in SCHED["items"]:
-        if it["id"] == sid:
-            it["enabled"] = bool(enabled)
-            sched_save()
-            return {"ok": True, "id": sid, "enabled": bool(enabled)}
-    return {"ok": False, "error": "没有这个任务：%s" % sid}
-
-
-def sched_del(sid: str) -> Dict[str, Any]:
-    n = len(SCHED["items"])
-    SCHED["items"] = [x for x in SCHED["items"] if x["id"] != sid]
-    if len(SCHED["items"]) == n:
-        return {"ok": False, "error": "没有这个任务：%s" % sid}
-    sched_save()
-    return {"ok": True, "id": sid}
-
-
-def sched_tick(now: Optional[float] = None, runner=None) -> List[Dict[str, Any]]:
-    """到点就跑。runner 可注入（测试用），默认走 cycle()。"""
-    now = now or time.time()
-    fired = []
-    for it in SCHED["items"]:
-        if not it.get("enabled"):
-            continue
-        if now - (it.get("last_run") or 0) < it["every_min"] * 60:
-            continue
-        it["last_run"] = now
-        it["runs"] = (it.get("runs") or 0) + 1
-        try:
-            if runner:
-                r = runner(it)
-            else:
-                r = cycle(it["prompt"], it.get("slots") or {},
-                          do_tool=it.get("do_tool", True))
-            it["last_result"] = ("ok=%s first_pass=%s task=%s"
-                                 % (r.get("ok"), r.get("first_pass"),
-                                    r.get("task_id", "")))[:200]
-            fired.append({"id": it["id"], "name": it["name"],
-                          "ok": bool(r.get("ok")), "task_id": r.get("task_id", "")})
-        except Exception as e:                            # noqa: BLE001
-            it["last_result"] = "error: %s: %s" % (type(e).__name__, str(e)[:150])
-            fired.append({"id": it["id"], "name": it["name"], "ok": False,
-                          "error": it["last_result"]})
-    if fired:
-        SCHED["ticks"] += 1
-        SCHED["last"] = round(now, 2)
-        sched_save()
-    return fired
-
-
-def sched_start(interval: int = 20) -> Dict[str, Any]:
-    """起一个后台线程巡检（20s 一次，粒度够用且几乎不耗资源）。"""
-    if SCHED["running"]:
-        return {"ok": True, "running": True, "note": "已经在跑了"}
-    sched_load()
-
-    def loop():
-        while SCHED["running"]:
-            try:
-                sched_tick()
-            except Exception:                             # noqa: BLE001
-                pass
-            time.sleep(max(5, interval))
-
-    SCHED["running"] = True
-    th = threading.Thread(target=loop, daemon=True, name="forge-sched")
-    th.start()
-    SCHED["_thread"] = th
-    return {"ok": True, "running": True, "interval": interval}
-
-
-def sched_stop() -> Dict[str, Any]:
-    SCHED["running"] = False
-    return {"ok": True, "running": False}
-
-
-def chat_with_role(role: str, message: str, slots: Optional[Dict] = None,
-                   model: str = "", task_id: str = "") -> Dict:
-    """对话框里选了哪个角色，就走哪条路。
-
-    用户要求：「我需要在对话框内可以选择跟哪一个模型对话」。
-    这不是"换个 prompt"——**每个角色的输入契约不同**：
-      · 指导模型：要需求（人话）
-      · 检查模型：要**待审的文件**（你贴一段文档进去）
-      · 优化模型：不看你的话，看运行数据
-      · 执行模型：还没接
-    所以这里必须按角色分流，而不是把同一句话塞给四个模型。
-    """
-    role = role or "guide"
-    if role == "executor":
-        return {"ok": False, "kind": "note", "role": role,
-                "reply": "执行模型还没接入 —— 它要能真的画图/布线/跑 EDA，"
-                         "不是聊天。现在它只接收指导文件当产物登记（见信息素板）。",
-                "elapsed_ms": 0}
-    if role == "checker":
-        if len((message or "").strip()) < 40:
-            return {"ok": False, "kind": "note", "role": role,
-                    "reply": "检查模型要看**待审的文件**。把文档正文贴进来（至少几十字），"
-                             "它才能挑毛病 —— 跟它聊天没意义，它是审判者不是顾问。",
-                    "elapsed_ms": 0}
-        r = audit(message, "（用户直接提交的文档，需求未知）", model=model, task_id=task_id)
-        r["role"] = role
-        r["kind"] = "audit"
-        return r
-    if role == "optimizer":
-        r = optimize(12, model=model, task_id=task_id)
-        r["role"] = role
-        r["kind"] = "optimize"
-        return r
-    r = ask(message, slots or {}, model=model, task_id=task_id)
-    r["role"] = "guide"
-    return r
-
-
 def watch_tick(now: Optional[float] = None) -> List[Dict[str, Any]]:
     """跑一轮检查。命中规则就记一条告警（带冷却，避免刷屏）。"""
     now = now or time.time()
@@ -2143,9 +1984,6 @@ class Handler(BaseHTTPRequestHandler):
                              "随请求发给本地服务，服务端**不落盘**；"
                              "关掉页面/清缓存就没了。",
             })
-        elif p == "/api/schedules":
-            self._json({"schedules": SCHED["items"], "running": SCHED["running"],
-                        "ticks": SCHED["ticks"], "last": SCHED["last"]})
         elif p == "/api/registry":
             self._json(registry_payload())
         else:
@@ -2158,8 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/tools/draft", "/api/tools/install", "/api/cycle",
                          "/api/pheromone/approve", "/api/pheromone/consult",
                          "/api/pheromone/reply", "/api/pheromone/revoke",
-                         "/api/schedules/add", "/api/schedules/toggle",
-                         "/api/schedules/del", "/api/registry/upsert",
+                         "/api/registry/upsert",
                          "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
             self._json({"error": "not found"}, 404)
@@ -2180,7 +2017,6 @@ class Handler(BaseHTTPRequestHandler):
         _NO_MSG = ("/api/optimize", "/api/pref", "/api/tools/draft", "/api/tools/install",
                    "/api/pheromone/approve", "/api/pheromone/consult",
                    "/api/pheromone/reply", "/api/pheromone/revoke",
-                   "/api/schedules/add", "/api/schedules/toggle", "/api/schedules/del",
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
                    "/api/keytest",
                    "/api/watch/start", "/api/watch/stop", "/api/watch/report")
@@ -2246,17 +2082,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(pheromone.revoke(body.get("task") or "",
                                             body.get("id") or "",
                                             body.get("why") or ""))
-                return
-            if route == "/api/schedules/add":
-                self._json(sched_add(body.get("name") or "", int(body.get("every_min") or 60),
-                                     body.get("prompt") or "", body.get("slots") or {},
-                                     bool(body.get("do_tool", True))))
-                return
-            if route == "/api/schedules/toggle":
-                self._json(sched_toggle(body.get("id") or "", bool(body.get("enabled", True))))
-                return
-            if route == "/api/schedules/del":
-                self._json(sched_del(body.get("id") or ""))
                 return
             if route == "/api/registry/upsert":
                 self._json(registry.upsert(body.get("tool") or {}))
@@ -2329,9 +2154,6 @@ def main(argv=None) -> int:
     print("  记忆：%s" % memory.stats())
     watch_start(300)
     print("  监控：已启动（每 300s 巡检一次；POST /api/watch/report 出日报）")
-    _s = sched_start(20)
-    print("  定时任务：%s（%d 条已登记）"
-          % ("已启动，每 20s 巡检" if _s.get("ok") else "未启动", len(sched_load())))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -698,62 +698,6 @@ _rg.toggle("kb.search", True)
 
 print()
 print("=" * 66)
-print("  [19] 定时任务：到点自动跑完整链")
-print("=" * 66)
-sv.SCHED["items"] = []
-sv._sched_path = lambda: __import__("pathlib").Path(_phdir) / "schedules.json"
-_a = sv.sched_add("每 2 分钟跑 LDO", 2, "做一个 LDO 板")
-ok("加任务成功", _a["ok"] and _a["item"]["every_min"] == 2)
-_LDO = _a["item"]["id"]
-ok("空 prompt 拒绝", sv.sched_add("x", 5, "")["ok"] is False)
-ok("最小粒度 1 分钟（不许 0）", sv.sched_add("x", 0, "p")["item"]["every_min"] == 1)
-# ★ 隔离：只留 LDO 这一条，否则别的任务到点一起跑，测不出"到点/没到点"
-sv.SCHED["items"] = [x for x in sv.SCHED["items"] if x["id"] == _LDO]
-sv.SCHED["items"][0]["last_run"] = 1000
-_f1 = sv.sched_tick(now=1000 + 60, runner=lambda it: {"ok": True, "task_id": "T-1"})
-ok("没到点不跑", _f1 == [], str(_f1)[:80])
-_f2 = sv.sched_tick(now=1000 + 130, runner=lambda it: {"ok": True, "task_id": "T-2"})
-ok("到点就跑", len(_f2) == 1 and _f2[0]["task_id"] == "T-2", str(_f2)[:100])
-ok("跑完记次数与结果", sv.SCHED["items"][0]["runs"] == 1
-   and "ok=True" in sv.SCHED["items"][0]["last_result"])
-ok("停用后不跑", sv.sched_toggle(_LDO, False)["ok"])
-ok("停用后 tick 不触发这条",
-   sv.sched_tick(now=99999, runner=lambda it: {"ok": True}) == [])
-ok("删任务", sv.sched_del(_LDO)["ok"])
-
-print()
-print("=" * 66)
-print("  [20] BYOK：用户自带 key（安全第一）")
-print("=" * 66)
-# 空/太短的 key 直接拒，不发请求
-ok("空 key 拒绝", sv.keytest("deepseek", "")["ok"] is False)
-ok("太短的 key 拒绝（像是没复制全）",
-   sv.keytest("deepseek", "sk-123")["ok"] is False)
-ok("自定义厂商缺 base/model 拒绝",
-   sv.keytest("custom", "sk-" + "x" * 30)["ok"] is False)
-
-# ★ 最要紧的一条：返回值里绝不许出现完整 key
-_r = sv.keytest("deepseek", "sk-" + "a" * 30 + "wxyz")
-ok("keytest 不回显完整 key",
-   all("sk-" + "a" * 30 not in str(v) for v in _r.values()), str(_r)[:160])
-ok("keytest 给的是打码后的（前6+后4）",
-   ("sk-aaa" in str(_r.get("masked", ""))) or ("error" in _r), str(_r)[:160])
-
-# conn 走线程局部：设了就用，没设就回落到环境变量
-sv.set_conn({"base": "https://api.deepseek.com", "key": "sk-byok-test",
-             "provider": "deepseek", "model": "deepseek-flash"})
-ok("set_conn 后能读到", (sv.cur_conn() or {}).get("key") == "sk-byok-test")
-sv.set_conn(None)
-ok("清掉后读不到", sv.cur_conn() is None)
-
-# ★ 不知道单价的模型不许报假钱
-_p = sv._price_of("some-user-model-xyz")
-ok("未知模型单价不瞎填 1/2 元", _p.get("in") == 0 and _p.get("out") == 0, _p)
-ok("未知模型标 unknown（前端据此不显示 ¥）", _p.get("unknown") == 1)
-ok("已知模型仍有价", sv._price_of("deepseek-flash").get("in") == 1)
-
-print()
-print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

@@ -24,7 +24,7 @@
   }
   /* ══ 外壳：图标轨 + 任务列表 + 对话 + 产物（四栏） ══
      ★ 2026-12-09 照市场主流 agent 的骨架重做（用户要求"先把框架和外壳做好"） */
-  .shell{flex:1; display:grid; min-height:0;
+  .shell{flex:1; display:grid; min-height:0; position:relative;
          grid-template-columns:56px 232px minmax(380px,1fr) minmax(420px,1.1fr);
          gap:0; background:var(--panel); border:1px solid var(--line);
          border-radius:var(--r-lg); box-shadow:var(--sh); overflow:hidden}
@@ -76,7 +76,44 @@
   main.chat{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid var(--line)}
   .art{display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff}
 
-  /* ── 通用小件 ── */
+  /* ⑤ 独立界面（切换，不是弹窗）：盖住 对话+产物 两栏
+     ★ 不能用 grid-column 显式定位 —— 那会把 auto-placement 的 main/art 挤到第二行，
+       把对话压成细条（实测踩过）。用绝对定位覆盖，不参与网格排布。 */
+  .view{position:absolute; top:0; right:0; bottom:0; left:288px; z-index:6;
+        background:var(--panel); display:flex; flex-direction:column;
+        min-height:0; min-width:0}
+  .view[hidden]{display:none}
+  @media (max-width:1180px){ .view{left:252px} }
+  .view-h{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid var(--line)}
+  .view-h b{font-size:13.5px}
+  .view-h .muted{font-size:12px;color:var(--muted)}
+  .view-b{flex:1;overflow:auto;padding:16px 20px 28px}
+
+  /* ⑥ 模态窗口 */
+  .modal{position:fixed;inset:0;z-index:50;background:rgba(16,38,42,.28);
+         display:flex;align-items:center;justify-content:center;padding:24px}
+  .modal[hidden]{display:none}
+  .modal-box{background:#fff;border-radius:14px;box-shadow:0 18px 50px rgba(10,60,58,.22);
+             width:min(860px,94vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden}
+  .modal-h{display:flex;align-items:center;padding:13px 16px;border-bottom:1px solid var(--line)}
+  .modal-h b{font-size:13.5px}
+  .modal-h .mx{margin-left:auto;border:0;background:transparent;font-size:20px;line-height:1;
+               color:var(--muted);cursor:pointer;padding:0 4px}
+  .modal-h .mx:hover{color:var(--ink)}
+  .modal-b{flex:1;overflow:auto;padding:14px 16px 20px}
+
+  /* 模态里的分区（工具/Skill/MCP/CLI） */
+  .sec{margin:0 0 14px}
+  .sec-h{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;
+         color:var(--ink-2);margin:0 0 6px;padding-bottom:4px;border-bottom:1px dashed #e6f0ef}
+  .sec-h .tag{font-weight:400}
+
+  /* 任务板（独立界面里的卡片） */
+  .pcard{border:1px solid #e3efef;border-radius:10px;background:#fbfefd;padding:10px 12px;margin:0 0 10px}
+  .pcard .ph{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+  .pcard .pb{margin-top:4px;font-size:13px}
+  .pcard.pend{border-color:#f0c583;background:#fffdf7}
+
   .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(140deg,#12b3a3,#0a7f75);
         display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px;letter-spacing:.5px}
   .brand{font-weight:650; letter-spacing:.2px}
@@ -309,10 +346,8 @@
   <!-- ① 图标轨（左侧最窄一列，全局导航） -->
   <nav class="rail">
     <div class="mark" title="铸板 Forge">铸</div>
-    <button class="ri on" data-go="chat" title="对话"><span>💬</span><i>对话</i></button>
     <button class="ri" data-go="tasks" title="任务板（四模型交接痕迹）"><span>🐜</span><i>任务</i></button>
-    <button class="ri" data-go="tools" title="工具 / Skill / MCP"><span>⚙</span><i>工具</i></button>
-    <button class="ri" data-go="sched" title="定时任务"><span>⏱</span><i>定时</i></button>
+    <button class="ri" data-go="tools" title="Skill / MCP / CLI"><span>⚙</span><i>工具</i></button>
     <button class="ri" data-go="keys" title="我的 API Key"><span>🔑</span><i>Key</i></button>
     <div class="rail-sp"></div>
     <button class="ri" id="btnCollapse" title="收起/展开右侧产物"><span>▤</span><i>产物</i></button>
@@ -375,7 +410,6 @@
           <button class="icobtn" id="btnAttach" title="附加文件（把内容带进对话）">＋</button>
           <select class="rolesel" id="role" title="跟哪一个模型对话"></select>
           <button class="icobtn" id="btnTools" title="工具 / Skill / MCP（按角色授权）">⚙</button>
-          <button class="icobtn" id="btnSched" title="定时任务">⏱</button>
           <button class="icobtn" id="btnPh" title="信息素板：四个模型靠这个交接">🐜</button>
           <button class="icobtn" id="btnKey" title="我的 API Key（用自己的模型，记自己的 token）">🔑</button>
           <div class="grow"></div>
@@ -411,6 +445,29 @@
         </div>
       </div>
   </aside>
+
+  <!-- ⑤ 独立界面：任务板（不是弹窗，是切到另一个界面） -->
+  <section class="view" id="viewTask" hidden>
+    <div class="view-h">
+      <button class="ghost" id="viewBack">← 返回对话</button>
+      <b id="viewTitle">任务板</b>
+      <span id="viewSub" class="muted"></span>
+      <div class="grow"></div>
+      <button class="ghost" id="viewRefresh">刷新</button>
+    </div>
+    <div class="view-b" id="viewBody"></div>
+  </section>
+</div>
+
+<!-- ⑥ 模态窗口（工具 / Key 从这里弹） -->
+<div class="modal" id="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <div class="modal-h">
+      <b id="modalTitle">标题</b>
+      <button class="mx" id="modalX" title="关闭">×</button>
+    </div>
+    <div class="modal-b" id="modalBody"></div>
+  </div>
 </div>
 
   <footer>
@@ -929,7 +986,7 @@ async function loadTasks() {
     box.querySelectorAll("[data-tk]").forEach(b => b.onclick = () => {
       CUR_TASK = b.dataset.tk;
       loadTasks();
-      renderPanel("ph");
+      renderPanel("tasks");
     });
   } catch (e) {
     box.innerHTML = `<div class="hint" style="padding:8px 10px">后端未连上</div>`;
@@ -943,7 +1000,7 @@ async function loadTasks() {
     shell.classList.toggle("no-art");
     col.classList.toggle("on");
   };
-  const MAP = { tasks: "ph", tools: "tools", sched: "sched", keys: "keys" };
+  const MAP = { tasks: "tasks", tools: "tools", keys: "keys" };
   document.querySelectorAll(".rail .ri[data-go]").forEach(b => {
     b.onclick = () => {
       document.querySelectorAll(".rail .ri[data-go]").forEach(x => x.classList.remove("on"));
@@ -965,6 +1022,12 @@ async function loadTasks() {
   };
   loadTasks();
   setInterval(loadTasks, 30000);
+
+  // 调试/书签入口：地址带 #tools / #keys / #tasks 就直接打开对应界面
+  const h = (location.hash || "").replace("#", "");
+  if (["tools", "keys", "tasks"].indexOf(h) >= 0) {
+    setTimeout(() => renderPanel(h), 500);
+  }
 })();
 
 const input = document.getElementById("input");
@@ -1189,8 +1252,7 @@ function buildConn() {
 
 /* ══ 我的 API Key 面板 ══ */
 async function renderKeys(box) {
-  box.innerHTML = `<div class="panel"><h4>我的 API Key<span class="x" data-x>×</span></h4>
-    <p class="hint">加载中…</p></div>`;
+  box.innerHTML = `<p class="hint">加载中…</p>`;
   try {
     const d = await (await fetch("/api/providers")).json();
     const keys = loadKeys();
@@ -1211,8 +1273,7 @@ async function renderKeys(box) {
       <div class="hint" data-km="${esc(p.id)}" style="margin:-2px 0 4px"></div>`;
     }).join("");
     const cu = keys.custom || {};
-    box.innerHTML = `<div class="panel"><h4>我的 API Key<span class="x" data-x>×</span></h4>
-      <p class="hint" style="margin:0 0 8px">
+    box.innerHTML = `<p class="hint" style="margin:0 0 10px">
         <b>${esc(d.byok_note || "")}</b><br>
         粘上之后，模型下拉里会多出「我的 Key」那一组，选它就用你的额度、记你的 token。
       </p>
@@ -1230,9 +1291,8 @@ async function renderKeys(box) {
           <button class="mini" id="cuSave">存</button>
         </div>
         <span class="hint" id="cuMsg"></span>
-      </div>
-    </div>`;
-    box.querySelector("[data-x]").onclick = () => renderPanel("");
+      </div>`;
+    box.querySelectorAll("[data-kt]").forEach(b => b.onclick = b.onclick);
     box.querySelectorAll("[data-kt]").forEach(b => b.onclick = async () => {
       const pid = b.dataset.kt;
       const inp = box.querySelector(`[data-k="${pid}"]`);
@@ -1255,11 +1315,11 @@ async function renderKeys(box) {
       const key = (inp.value || "").trim();
       if (!key) { box.querySelector(`[data-km="${pid}"]`).textContent = "输入框是空的"; return; }
       const o = loadKeys(); o[pid] = { key }; saveKeys(o);
-      renderPanel(""); renderPanel("keys"); loadModels();
+      renderKeys(box); loadModels();
     });
     box.querySelectorAll("[data-kc]").forEach(b => b.onclick = () => {
       const o = loadKeys(); delete o[b.dataset.kc]; saveKeys(o);
-      renderPanel(""); renderPanel("keys"); loadModels();
+      renderKeys(box); loadModels();
     });
     const t = box.querySelector("#cuTest");
     if (t) t.onclick = async () => {
@@ -1287,70 +1347,136 @@ async function renderKeys(box) {
       const o = loadKeys();
       o.custom = { base, model, key: key || (o.custom || {}).key || "" };
       saveKeys(o);
-      renderPanel(""); renderPanel("keys"); loadModels();
+      renderKeys(box); loadModels();
     };
   } catch (e) {
-    box.innerHTML = `<div class="panel"><h4>我的 API Key<span class="x" data-x>×</span></h4>
-      <p class="hint">读取失败：${esc(String(e.message || e))}</p></div>`;
-    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+    box.innerHTML = `<p class="hint">读取失败：${esc(String(e.message || e))}</p>`;
   }
 }
 
 
-/* ══ 侧栏面板：工具 / 定时任务 / 信息素板 ══ */
+/* ══ 面板路由：任务=切界面，工具/Key=弹窗 ══
+   ★ 用户要求：「是一个软件不是网页，点了按钮后弹出来的是一个窗口或者切换另一个单独的界面」 */
+function openModal(title, which) {
+  const m = document.getElementById("modal");
+  if (!m) return null;
+  document.getElementById("modalTitle").textContent = title;
+  m.dataset.which = which || "";
+  m.hidden = false;
+  const b = document.getElementById("modalBody");
+  b.innerHTML = `<p class="hint">加载中…</p>`;
+  return b;
+}
+function closeModal() {
+  const m = document.getElementById("modal");
+  if (m) { m.hidden = true; m.dataset.which = ""; }
+}
+function showTaskView() {
+  const v = document.getElementById("viewTask");
+  if (!v) return;
+  v.hidden = false;
+  renderPheromone(document.getElementById("viewBody"));
+}
+function hideTaskView() {
+  const v = document.getElementById("viewTask");
+  if (v) v.hidden = true;
+}
 function renderPanel(which) {
-  const box = document.getElementById("panelBox");
-  if (!box) return;
-  if (box.dataset.which === which) { box.innerHTML = ""; box.dataset.which = ""; return; }
-  box.dataset.which = which;
-  if (which === "tools") return renderTools(box);
-  if (which === "sched") return renderSched(box);
-  if (which === "ph") return renderPheromone(box);
-  if (which === "keys") return renderKeys(box);
-  box.innerHTML = "";
+  if (!which) { closeModal(); hideTaskView(); return; }
+  if (which === "tasks" || which === "ph") { closeModal(); return showTaskView(); }
+  if (which === "tools") { hideTaskView(); return renderTools(openModal("工具 · Skill · MCP · CLI", "tools")); }
+  if (which === "keys") { hideTaskView(); return renderKeys(openModal("我的 API Key", "keys")); }
+  closeModal(); hideTaskView();
 }
 
+/* 关闭手势：× / 点遮罩 / Esc */
+(function wireModal() {
+  const m = document.getElementById("modal");
+  const x = document.getElementById("modalX");
+  if (x) x.onclick = closeModal;
+  if (m && m.addEventListener) m.addEventListener("click", e => { if (e.target === m) closeModal(); });
+  if (document.addEventListener) {
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") { closeModal(); hideTaskView(); }
+    });
+  }
+  const b = document.getElementById("viewBack");
+  if (b) b.onclick = () => {
+    hideTaskView();
+    document.querySelectorAll(".rail .ri").forEach(x => x.classList.remove("on"));
+  };
+  const r = document.getElementById("viewRefresh");
+  if (r) r.onclick = () => renderPheromone(document.getElementById("viewBody"));
+})();
+
+
 async function renderTools(box) {
+  if (!box) return;
   const role = (document.getElementById("role") || {}).value || "guide";
-  box.innerHTML = `<div class="panel"><h4>工具 / Skill / MCP<span class="x" data-x>×</span></h4>
-    <p class="hint">加载中…</p></div>`;
+  const ROLE_LABEL = { guide: "指导模型", executor: "执行模型",
+                       checker: "检查模型", optimizer: "优化模型" };
   try {
     const d = await (await fetch("/api/registry")).json();
     const mine = new Set(d.by_role[role] || []);
-    const rows = (d.tools || []).map(t => {
-      const has = mine.has(t.id);
-      return `<div class="row">
+    const all = d.tools || [];
+    // ★ 按"是什么东西"分组：Skill / MCP / CLI / 内置 —— 用户要的就是这个分类
+    const GROUPS = [
+      { k: "skill", t: "Skill（知识 / 流程）",
+        d: "知识库检索、复用闸门这类「能力」，不执行外部程序",
+        pick: t => t.kind === "kb" },
+      { k: "calc", t: "内置计算器",
+        d: "数字必须由它算出，禁止心算；模型缺工具时会自己申报",
+        pick: t => t.kind === "calc" },
+      { k: "cli", t: "CLI（外部命令）",
+        d: "白名单内的可执行程序，参数逐个传、不走 shell",
+        pick: t => t.kind === "cli" },
+      { k: "mcp", t: "MCP 服务器",
+        d: "stdio 协议，握手后它会自报有哪些工具（这是 MCP 与 CLI 的本质差别）",
+        pick: t => t.kind === "mcp" },
+      { k: "http", t: "HTTP 接口",
+        d: "内部服务 / 数据源，只允许 http(s)",
+        pick: t => t.kind === "http" },
+    ];
+    const row = (t) => `<div class="row">
         <span class="nm">${esc(t.label || t.id)}</span>
         <span class="k">${esc(t.kind)}</span>
-        <span class="grow muted" style="font-size:11.5px">${esc((t.desc || "").slice(0, 60))}</span>
-        ${has ? `<span class="tag ok">已授权</span>` : `<span class="tag">未授权</span>`}
+        <span class="grow muted" style="font-size:11.5px">${esc((t.desc || "").slice(0, 70))}</span>
+        ${mine.has(t.id) ? `<span class="tag ok">已授权</span>` : `<span class="tag">未授权</span>`}
         ${t.enabled ? `<span class="tag ok">开</span>` : `<span class="tag no">关</span>`}
         <button class="mini" data-tog="${esc(t.id)}" data-on="${t.enabled ? "0" : "1"}">
           ${t.enabled ? "关掉" : "开启"}</button>
         <button class="mini" data-probe="${esc(t.id)}">探活</button>
       </div>`;
+    const secs = GROUPS.map(g => {
+      const list = all.filter(g.pick);
+      if (!list.length) return "";
+      return `<div class="sec"><div class="sec-h">${esc(g.t)}
+          <span class="tag">${list.length}</span>
+          <span class="muted" style="font-weight:400;font-size:11px">${esc(g.d)}</span></div>
+        ${list.map(row).join("")}</div>`;
     }).join("");
-    box.innerHTML = `<div class="panel"><h4>工具 / Skill / MCP · 当前角色 ${esc(role)}
-        <span class="x" data-x>×</span></h4>
-      <p class="hint" style="margin:0 0 8px">工具是**按角色授权**的：指导模型不该有"改文件"的能力，
-        检查模型不该能改代码（能改就能自证清白）。CLI 只许白名单命令。</p>
-      ${rows}
-      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px">
-        <b style="font-size:12px">挂一个 MCP 服务器</b>
-        <input type="text" id="mcpCmd" placeholder="命令，如 npx" style="width:110px">
-        <input type="text" id="mcpArgs" placeholder="参数，如 -y @modelcontextprotocol/server-filesystem" style="flex:1;min-width:180px">
-        <button class="mini" id="mcpAdd">登记</button>
-        <span class="hint" id="mcpMsg"></span>
-      </div>
-      <p class="hint" style="margin:6px 0 0">白名单命令：${esc((d.cli_allow || []).join(" / "))}</p>
-    </div>`;
-    box.querySelector("[data-x]").onclick = () => renderPanel("");
+    box.innerHTML = `
+      <p class="hint" style="margin:0 0 10px">
+        <b>工具是按角色授权的</b>（当前：<b>${esc(ROLE_LABEL[role] || role)}</b>）——
+        指导模型不该有"改文件"的能力，检查模型不该能改代码（能改就能自证清白）。
+      </p>
+      ${secs || `<p class="hint">注册表是空的。</p>`}
+      <div class="sec"><div class="sec-h">挂一个 MCP 服务器</div>
+        <div class="row">
+          <input type="text" id="mcpCmd" placeholder="命令，如 npx" style="width:110px">
+          <input type="text" id="mcpArgs" placeholder="参数，如 -y @modelcontextprotocol/server-filesystem"
+                 style="flex:1;min-width:200px">
+          <button class="mini" id="mcpAdd">登记</button>
+          <span class="hint" id="mcpMsg"></span>
+        </div>
+        <p class="hint" style="margin:4px 0 0">CLI 白名单：${esc((d.cli_allow || []).join(" / "))}</p>
+      </div>`;
     box.querySelectorAll("[data-tog]").forEach(b => b.onclick = async () => {
       await fetch("/api/registry/toggle", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: b.dataset.tog, enabled: b.dataset.on === "1" })
       });
-      renderPanel(""); renderPanel("tools");
+      renderTools(box);
     });
     box.querySelectorAll("[data-probe]").forEach(b => b.onclick = async () => {
       b.textContent = "…";
@@ -1372,137 +1498,87 @@ async function renderTools(box) {
           roles: [role], enabled: false, desc: "stdio MCP 服务器" } })
       })).json();
       box.querySelector("#mcpMsg").textContent = r.ok ? "已登记，点「开启」后可用" : (r.error || "失败");
+      if (r.ok) setTimeout(() => renderTools(box), 500);
     };
   } catch (e) {
-    box.innerHTML = `<div class="panel"><h4>工具<span class="x" data-x>×</span></h4>
-      <p class="hint">读注册表失败：${esc(String(e.message || e))}</p></div>`;
-    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+    box.innerHTML = `<p class="hint">读注册表失败：${esc(String(e.message || e))}</p>`;
   }
 }
 
-async function renderSched(box) {
-  box.innerHTML = `<div class="panel"><h4>定时任务<span class="x" data-x>×</span></h4>
-    <p class="hint">加载中…</p></div>`;
-  try {
-    const d = await (await fetch("/api/schedules")).json();
-    const items = (d.schedules || []).map(s => `<div class="row">
-        <span class="nm">${esc(s.name)}</span>
-        <span class="k">每 ${s.every_min} 分钟</span>
-        ${s.enabled ? `<span class="tag ok">开</span>` : `<span class="tag no">停</span>`}
-        <span class="grow muted" style="font-size:11px">${esc(s.last_result || "还没跑过")}</span>
-        <span class="k">${s.runs || 0} 次</span>
-        <button class="mini" data-st="${esc(s.id)}" data-on="${s.enabled ? "0" : "1"}">
-          ${s.enabled ? "停" : "开"}</button>
-        <button class="mini" data-sd="${esc(s.id)}">删</button>
-      </div>`).join("") || `<p class="hint">还没有定时任务。</p>`;
-    box.innerHTML = `<div class="panel"><h4>定时任务 ${d.running ? '<span class="tag ok">巡检中</span>' : '<span class="tag no">已停</span>'}
-        <span class="x" data-x>×</span></h4>
-      ${items}
-      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px;flex-direction:column;align-items:stretch;gap:6px">
-        <b style="font-size:12px">加一条</b>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <input type="text" id="scName" placeholder="名字" style="width:110px">
-          <input type="number" id="scEvery" value="60" min="1" style="width:80px"> 分钟
-          <input type="text" id="scPrompt" placeholder="要跑的需求（会走完整四模型链）" style="flex:1;min-width:220px">
-          <button class="mini" id="scAdd">加上</button>
-        </div>
-        <span class="hint" id="scMsg"></span>
-      </div>
-    </div>`;
-    box.querySelector("[data-x]").onclick = () => renderPanel("");
-    box.querySelectorAll("[data-st]").forEach(b => b.onclick = async () => {
-      await fetch("/api/schedules/toggle", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: b.dataset.st, enabled: b.dataset.on === "1" })
-      });
-      renderPanel(""); renderPanel("sched");
-    });
-    box.querySelectorAll("[data-sd]").forEach(b => b.onclick = async () => {
-      await fetch("/api/schedules/del", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: b.dataset.sd })
-      });
-      renderPanel(""); renderPanel("sched");
-    });
-    box.querySelector("#scAdd").onclick = async () => {
-      const r = await (await fetch("/api/schedules/add", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: box.querySelector("#scName").value,
-          every_min: +box.querySelector("#scEvery").value || 60,
-          prompt: box.querySelector("#scPrompt").value
-        })
-      })).json();
-      box.querySelector("#scMsg").textContent = r.ok ? "已加，到点会自动跑" : (r.error || "失败");
-      if (r.ok) setTimeout(() => { renderPanel(""); renderPanel("sched"); }, 500);
-    };
-  } catch (e) {
-    box.innerHTML = `<div class="panel"><h4>定时任务<span class="x" data-x>×</span></h4>
-      <p class="hint">读取失败：${esc(String(e.message || e))}</p></div>`;
-    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
-  }
-}
-
+/* 任务板：这是"切换另一个界面"，不是弹窗 */
 async function renderPheromone(box) {
-  box.innerHTML = `<div class="panel"><h4>信息素板<span class="x" data-x>×</span></h4>
-    <p class="hint">加载中…</p></div>`;
+  if (!box) return;
+  box.innerHTML = `<p class="hint">加载中…</p>`;
+  const sub = document.getElementById("viewSub");
   try {
     const d = await (await fetch("/api/pheromone")).json();
     const latest = d.latest;
     if (!latest) {
-      box.innerHTML = `<div class="panel"><h4>信息素板<span class="x" data-x>×</span></h4>
-        <p class="hint">还没有任务板 —— 跑一次生成就有了。</p></div>`;
-      box.querySelector("[data-x]").onclick = () => renderPanel("");
+      box.innerHTML = `<div class="empty" style="height:60%"><div>
+        <h3>还没有任务板</h3>
+        <p>说一句需求就会开一块板子 —— 四个模型靠它交接</p></div></div>`;
+      if (sub) sub.textContent = "";
       return;
     }
     const tid = latest.task_id;
     const full = await (await fetch("/api/pheromone?task=" + encodeURIComponent(tid))).json();
-    const items = (full.board || []).slice(-14).map(x => `
-      <div class="ph-item" style="border-left-color:${x.status === "pending" ? "var(--warn)" : "var(--accent)"}">
-        <div class="h">[${esc(x.kind)}] ${esc(x.from)} → ${esc(x.to || "所有下游")}
-          · 可信度 ${x.confidence}${x.status === "pending" ? " · <b>待你批准</b>" : ""}</div>
-        <div>${esc(x.summary || x.id)}</div>
+    if (sub) sub.textContent = tid + " · " + (full.board || []).length + " 条痕迹";
+    const KIND = { requirement: "用户原话", spec: "规格", decision: "决策",
+      assumption: "假设", artifact: "产物", gate_result: "判据结果",
+      verdict: "审查结论", lesson: "经验", tool_gap: "缺工具",
+      consult: "跨角色提问", consult_reply: "回答" };
+    const items = (full.board || []).slice().reverse().slice(0, 20).map(x => `
+      <div class="pcard${x.status === "pending" ? " pend" : ""}">
+        <div class="ph">
+          <span class="tag ${x.status === "pending" ? "no" : "ok"}">${esc(KIND[x.kind] || x.kind)}</span>
+          <span>${esc(x.from)} → ${esc(x.to || "所有下游")}</span>
+          <span>可信度 ${x.confidence}</span>
+          ${x.status === "pending" ? `<b>待你批准</b>` : ""}
+          <span class="grow"></span>
+          <span>${esc(x.id)}</span>
+        </div>
+        <div class="pb">${esc(x.summary || "")}</div>
         ${x.status === "pending"
-          ? `<button class="mini" data-ap="${esc(x.id)}">批准</button>
-             <button class="mini" data-rj="${esc(x.id)}">驳回</button>` : ""}
+          ? `<div style="margin-top:6px">
+               <button class="mini" data-ap="${esc(x.id)}">批准</button>
+               <button class="mini" data-rj="${esc(x.id)}">驳回</button></div>` : ""}
       </div>`).join("") || `<p class="hint">板子还是空的。</p>`;
     const gates = Object.entries(latest.contracts || {}).map(([r, g]) =>
-      `<span class="tag ${g.ok ? "ok" : "no"}">${r}: ${g.ok ? "可开工" : "缺 " + (g.missing || []).join("/")}</span>`
+      `<span class="tag ${g.ok ? "ok" : "no"}">${r}：${g.ok ? "可开工" : "缺 " + (g.missing || []).join("/")}</span>`
     ).join(" ");
-    box.innerHTML = `<div class="panel"><h4>信息素板 · ${esc(tid)}
-        <span class="x" data-x>×</span></h4>
-      <p class="hint" style="margin:0 0 8px">
-        <b>模型之间不说话</b>，靠这块板交接：上游留结构化痕迹，下游只读它需要的。
-        上游一变，依赖它的痕迹就<b>蒸发</b>（这就是不会拿着过期规格干活的原因）。
+    box.innerHTML = `
+      <p class="hint" style="margin:0 0 10px">
+        <b>模型之间不说话</b>，靠这块板交接：上游留结构化痕迹，下游只读它需要的那几条。
+        上游一变，依赖它的痕迹就<b>蒸发</b> —— 这样不会拿着过期规格干活。
       </p>
-      <div style="margin-bottom:8px">${gates}</div>
-      ${items}
-      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px">
-        <b style="font-size:12px">让两个角色对话（须你批准）</b>
-        <select id="phFrom" class="rolesel"><option value="checker">检查模型</option>
-          <option value="optimizer">优化模型</option><option value="guide">指导模型</option></select>
-        <span>问</span>
-        <select id="phTo" class="rolesel"><option value="guide">指导模型</option>
-          <option value="checker">检查模型</option><option value="optimizer">优化模型</option></select>
-        <input type="text" id="phQ" placeholder="要问什么" style="flex:1;min-width:160px">
-        <button class="mini" id="phAsk">申请</button>
-      </div>
-      <span class="hint" id="phMsg"></span>
-    </div>`;
-    box.querySelector("[data-x]").onclick = () => renderPanel("");
+      <div style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap">
+        <span class="tag">交接契约</span>${gates}</div>
+      <div style="display:grid;gap:8px">${items}</div>
+      <div class="sec" style="margin-top:16px"><div class="sec-h">让两个角色对话（须你批准）</div>
+        <div class="row">
+          <select id="phFrom" class="rolesel"><option value="checker">检查模型</option>
+            <option value="optimizer">优化模型</option><option value="guide">指导模型</option></select>
+          <span>问</span>
+          <select id="phTo" class="rolesel"><option value="guide">指导模型</option>
+            <option value="checker">检查模型</option><option value="optimizer">优化模型</option></select>
+          <input type="text" id="phQ" placeholder="要问什么" style="flex:1;min-width:200px">
+          <button class="mini" id="phAsk">申请</button>
+          <span class="hint" id="phMsg"></span>
+        </div>
+      </div>`;
     box.querySelectorAll("[data-ap]").forEach(b => b.onclick = async () => {
       await fetch("/api/pheromone/approve", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ task: tid, id: b.dataset.ap, ok: true })
       });
-      renderPanel(""); renderPanel("ph");
+      renderPheromone(box);
     });
     box.querySelectorAll("[data-rj]").forEach(b => b.onclick = async () => {
       await fetch("/api/pheromone/approve", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ task: tid, id: b.dataset.rj, ok: false })
       });
-      renderPanel(""); renderPanel("ph");
+      renderPheromone(box);
     });
     box.querySelector("#phAsk").onclick = async () => {
       const r = await (await fetch("/api/pheromone/consult", {
@@ -1513,13 +1589,11 @@ async function renderPheromone(box) {
         })
       })).json();
       box.querySelector("#phMsg").textContent = r.ok === false
-        ? (r.error || "失败") : "已提交，等你在上面点「批准」对方才看得到";
-      if (r.id) setTimeout(() => { renderPanel(""); renderPanel("ph"); }, 600);
+        ? (r.error || "失败") : "已提交 —— 你在上面点「批准」，对方才看得到";
+      if (r.id) setTimeout(() => renderPheromone(box), 600);
     };
   } catch (e) {
-    box.innerHTML = `<div class="panel"><h4>信息素板<span class="x" data-x>×</span></h4>
-      <p class="hint">读取失败：${esc(String(e.message || e))}</p></div>`;
-    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+    box.innerHTML = `<p class="hint">读取失败：${esc(String(e.message || e))}</p>`;
   }
 }
 
@@ -1826,6 +1900,8 @@ function showDoc(d, bubble) {
 }
 
 async function generate(req) {
+  hideTaskView();          // 回到对话：任务界面只是"看一眼板子"，不是工作区
+  closeModal();
   // ★ 附件内容并进请求；并进后清空，避免下一轮重复带上
   const _att = attachText();
   if (_att) { req = req + _att; attachClear(); }
@@ -2094,18 +2170,16 @@ document.querySelectorAll(".chip").forEach(c => c.onclick = () => { input.value 
 /* ══ 工具栏：附件 / 工具 / 定时 / 信息素 ══ */
 (function wireBar() {
   const bT = document.getElementById("btnTools");
-  const bS = document.getElementById("btnSched");
   const bP = document.getElementById("btnPh");
   const bA = document.getElementById("btnAttach");
   const fp = document.getElementById("filePick");
   const list = document.getElementById("attachList");
   const mark = (btn, on) => { if (btn) btn.classList.toggle("on", on); };
 
-  if (bT) bT.onclick = () => { const on = bT.classList.contains("on"); renderPanel("tools"); mark(bT, !on); mark(bS, false); mark(bP, false); };
-  if (bS) bS.onclick = () => { const on = bS.classList.contains("on"); renderPanel("sched"); mark(bS, !on); mark(bT, false); mark(bP, false); };
-  if (bP) bP.onclick = () => { const on = bP.classList.contains("on"); renderPanel("ph"); mark(bP, !on); mark(bT, false); mark(bS, false); };
+  if (bT) bT.onclick = () => { const on = bT.classList.contains("on"); renderPanel("tools"); mark(bT, !on); mark(bP, false); };
+  if (bP) bP.onclick = () => { const on = bP.classList.contains("on"); renderPanel("ph"); mark(bP, !on); mark(bT, false); };
   const bK = document.getElementById("btnKey");
-  if (bK) bK.onclick = () => { const on = bK.classList.contains("on"); renderPanel("keys"); mark(bK, !on); mark(bT, false); mark(bS, false); mark(bP, false); };
+  if (bK) bK.onclick = () => { const on = bK.classList.contains("on"); renderPanel("keys"); mark(bK, !on); mark(bT, false); mark(bP, false); };
 
   // 附件：文本文件读进对话，二进制只记名字（不假装能读）
   if (bA && fp) {
