@@ -616,6 +616,105 @@ ok("标签只在行尾（不插进句子中间）",
 
 print()
 print("=" * 66)
+print("  [17] 信息素：四模型靠「痕迹」交接，不靠对话")
+print("=" * 66)
+import tempfile as _tf
+_phdir = _tf.mkdtemp()
+sv.pheromone.ROOT = __import__("pathlib").Path(_phdir) / "pheromone"
+ph = sv.pheromone
+
+_t = ph.new_task("做一个 5V 转 3.3V LDO 板")
+ok("开任务板 + 用户原话记为 requirement",
+   [x["kind"] for x in ph.board(_t)] == ["requirement"],
+   [x["kind"] for x in ph.board(_t)])
+
+# ★ 开工闸门：只有 requirement 时，执行模型不许开工
+_g = ph.check_contract(_t, "executor")
+ok("缺 spec → 执行模型不许开工", _g["ok"] is False and _g["missing"] == ["spec"])
+
+_s = ph.leave(_t, "guide", "spec", {"layers": "2 层"}, "规格", confidence=0.95)
+_d = ph.leave(_t, "guide", "decision", {"why": "过热"}, "选 SOT-223", deps=[_s["id"]])
+ok("补了 spec → 执行模型可开工", ph.check_contract(_t, "executor")["ok"] is True)
+ok("指导交付自检通过（spec+decision 都留了）",
+   ph.check_delivery(_t, "guide")["ok"] is True)
+ok("检查模型仍被拦住（缺 artifact）",
+   ph.check_contract(_t, "checker")["missing"] == ["artifact"])
+
+# ★ 蒸发：撤销上游，依赖它的自动失效
+_r = ph.revoke(_t, _s["id"], "用户改了层数")
+ok("撤销 spec → 依赖它的 decision 一起蒸发",
+   _r["evaporated"] == [_d["id"]] and
+   [x["kind"] for x in ph.board(_t)] == ["requirement"], _r)
+ok("蒸发后执行模型又开不了工", ph.check_contract(_t, "executor")["ok"] is False)
+
+# ★ digest 只给这个角色需要的
+_s2 = ph.leave(_t, "guide", "spec", {"layers": "4 层"}, "规格v2")
+_dg = ph.digest(_t, "executor")
+ok("digest 里有 spec 全文", "4 层" in _dg)
+ok("digest 里写清'你干完必须留下什么'", "artifact" in _dg and "gate_result" in _dg)
+
+# ★ 咨询：未批准对方看不到
+_c = ph.consult(_t, "checker", "guide", "θja 按哪个数算的？", "复核需要")
+ok("咨询默认 pending（不自动唤醒对方）", _c["status"] == "pending")
+ok("未批准时对方读不到", "consult" not in [x["kind"] for x in ph.board(_t, for_role="guide")])
+ok("但 digest 会提示'有人申请对话'", "申请跟你对话" in ph.digest(_t, "guide"))
+ph.approve(_t, _c["id"])
+ok("批准后才看得到", "consult" in [x["kind"] for x in ph.board(_t, for_role="guide")])
+_rp = ph.reply(_t, "guide", _c["id"], "按 datasheet 最差条件 250")
+ok("回复挂在上一条下面（deps 指向它）", _rp["deps"] == [_c["id"]])
+
+print()
+print("=" * 66)
+print("  [18] 工具注册表：按角色授权 + 白名单")
+print("=" * 66)
+_rg = sv.registry
+_rg.REG_FILE = __import__("pathlib").Path(_phdir) / "registry.json"
+ok("首次加载自动登记内置工具", len(_rg.all_tools()) >= 6, len(_rg.all_tools()))
+ok("指导模型不该有 CLI 工具（只出方案不动手）",
+   all(t["kind"] != "cli" for t in _rg.for_role("guide")),
+   [t["id"] for t in _rg.for_role("guide")])
+ok("cli 白名单拦住 rm",
+   _rg.upsert({"id": "cli.rm", "kind": "cli", "cmd": "rm"})["ok"] is False)
+ok("http 拦住 file://",
+   _rg.upsert({"id": "h1", "kind": "http", "url": "file:///etc/passwd"})["ok"] is False)
+ok("合法 http 能登记",
+   _rg.upsert({"id": "h2", "kind": "http", "url": "https://example.com",
+               "roles": ["guide"]})["ok"] is True)
+_r1 = _rg.call_cli("echo", ["hello"])
+ok("白名单内命令真执行", _r1["ok"] and "hello" in _r1["stdout"], str(_r1)[:100])
+ok("白名单外命令拒绝", _rg.call_cli("curl", ["-s", "x"])["ok"] is False)
+ok("toggle 能开关工具",
+   _rg.toggle("kb.search", False)["ok"] and
+   "kb.search" not in [t["id"] for t in _rg.for_role("guide")])
+_rg.toggle("kb.search", True)
+
+print()
+print("=" * 66)
+print("  [19] 定时任务：到点自动跑完整链")
+print("=" * 66)
+sv.SCHED["items"] = []
+sv._sched_path = lambda: __import__("pathlib").Path(_phdir) / "schedules.json"
+_a = sv.sched_add("每 2 分钟跑 LDO", 2, "做一个 LDO 板")
+ok("加任务成功", _a["ok"] and _a["item"]["every_min"] == 2)
+_LDO = _a["item"]["id"]
+ok("空 prompt 拒绝", sv.sched_add("x", 5, "")["ok"] is False)
+ok("最小粒度 1 分钟（不许 0）", sv.sched_add("x", 0, "p")["item"]["every_min"] == 1)
+# ★ 隔离：只留 LDO 这一条，否则别的任务到点一起跑，测不出"到点/没到点"
+sv.SCHED["items"] = [x for x in sv.SCHED["items"] if x["id"] == _LDO]
+sv.SCHED["items"][0]["last_run"] = 1000
+_f1 = sv.sched_tick(now=1000 + 60, runner=lambda it: {"ok": True, "task_id": "T-1"})
+ok("没到点不跑", _f1 == [], str(_f1)[:80])
+_f2 = sv.sched_tick(now=1000 + 130, runner=lambda it: {"ok": True, "task_id": "T-2"})
+ok("到点就跑", len(_f2) == 1 and _f2[0]["task_id"] == "T-2", str(_f2)[:100])
+ok("跑完记次数与结果", sv.SCHED["items"][0]["runs"] == 1
+   and "ok=True" in sv.SCHED["items"][0]["last_result"])
+ok("停用后不跑", sv.sched_toggle(_LDO, False)["ok"])
+ok("停用后 tick 不触发这条",
+   sv.sched_tick(now=99999, runner=lambda it: {"ok": True}) == [])
+ok("删任务", sv.sched_del(_LDO)["ok"])
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

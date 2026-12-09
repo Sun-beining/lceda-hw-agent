@@ -24,14 +24,16 @@ import inspect
 import json
 import os
 import re
+import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import kb, memory, toolsmith
+from . import kb, memory, pheromone, registry, toolsmith
 from .calc import basic as calc
 from .judge import cite, reuse
 from .judge.cite import CALC_CALL_RE
@@ -154,6 +156,198 @@ def watch_metrics(window: int = 20) -> Dict[str, Any]:
         "first_pass_rate": (round(sum(1 for i in audits if i["first_pass"]) / len(audits), 3)
                             if audits else None),
     }
+
+
+def roles_payload() -> Dict[str, Any]:
+    """对话框里的角色选择器用这个 —— 四个模型各自能干什么、用什么模型、有什么工具。"""
+    m = pick_role_models()
+    meta = {
+        "guide": ("指导模型", "跟你聊需求、追问、出原理图设计指导文件", True),
+        "executor": ("执行模型", "画图 / 布线 / 跑 EDA 工具（暂未接入，产物以指导文件代替）", False),
+        "checker": ("检查模型", "独立审查别人的产出，只挑毛病不给面子", True),
+        "optimizer": ("优化模型", "看运行数据，改 agent 自己（prompt / 知识库 / 判据）", True),
+    }
+    out = []
+    for r in pheromone.ROLES:
+        label, desc, can_chat = meta[r]
+        out.append({
+            "id": r, "label": label, "desc": desc, "model": m.get(r, ""),
+            "can_chat": can_chat,
+            "tools": [t["id"] for t in registry.for_role(r)],
+            "tools_all": [t["id"] for t in registry.for_role(r, only_enabled=False)],
+            "needs": pheromone.CONTRACTS[r]["needs"],
+            "leaves": pheromone.CONTRACTS[r]["leaves"],
+        })
+    return {"roles": out, "default": "guide"}
+
+
+def registry_payload() -> Dict[str, Any]:
+    return {"tools": registry.all_tools(),
+            "by_role": {r: [t["id"] for t in registry.for_role(r, only_enabled=False)]
+                        for r in pheromone.ROLES},
+            "cli_allow": list(registry.CLI_ALLOW),
+            "kinds": {"calc": "内置计算器", "kb": "知识库", "cli": "外部命令",
+                      "http": "HTTP 接口", "mcp": "MCP 服务器"}}
+
+
+# ── 定时任务（用户 2026-12-09：要有定时任务功能）────────────────
+SCHED_FILE_NAME = "schedules.json"
+SCHED: Dict[str, Any] = {"running": False, "items": [], "ticks": 0,
+                         "last": None, "_thread": None}
+
+
+def _sched_path() -> Path:
+    return memory.ROOT / SCHED_FILE_NAME
+
+
+def sched_load() -> List[Dict[str, Any]]:
+    p = _sched_path()
+    if not p.is_file():
+        return []
+    try:
+        SCHED["items"] = json.loads(p.read_text(encoding="utf-8")).get("items") or []
+    except Exception:                                     # noqa: BLE001
+        SCHED["items"] = []
+    return SCHED["items"]
+
+
+def sched_save() -> None:
+    p = _sched_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"items": SCHED["items"]}, ensure_ascii=False, indent=1),
+                 encoding="utf-8")
+
+
+def sched_add(name: str, every_min: int, prompt: str, slots: Optional[Dict] = None,
+              do_tool: bool = True) -> Dict[str, Any]:
+    """加一条定时任务。every_min 是最小粒度（不做 cron 表达式 —— 够用且不容易写错）。"""
+    if not (prompt or "").strip():
+        return {"ok": False, "error": "prompt 不能为空"}
+    # ★ 别写 `every_min or 60`：传 0 会被吞成 60。0 应该夹到 1（用户想"每分钟"）
+    every_min = 60 if every_min in (None, "") else max(1, int(every_min))
+    it = {"id": "S-%s" % uuid.uuid4().hex[:6], "name": (name or prompt)[:40],
+          "every_min": every_min, "prompt": prompt[:800], "slots": slots or {},
+          "do_tool": bool(do_tool), "enabled": True,
+          "created": round(time.time(), 2), "last_run": 0, "runs": 0,
+          "last_result": ""}
+    SCHED["items"].append(it)
+    sched_save()
+    return {"ok": True, "item": it}
+
+
+def sched_toggle(sid: str, enabled: bool) -> Dict[str, Any]:
+    for it in SCHED["items"]:
+        if it["id"] == sid:
+            it["enabled"] = bool(enabled)
+            sched_save()
+            return {"ok": True, "id": sid, "enabled": bool(enabled)}
+    return {"ok": False, "error": "没有这个任务：%s" % sid}
+
+
+def sched_del(sid: str) -> Dict[str, Any]:
+    n = len(SCHED["items"])
+    SCHED["items"] = [x for x in SCHED["items"] if x["id"] != sid]
+    if len(SCHED["items"]) == n:
+        return {"ok": False, "error": "没有这个任务：%s" % sid}
+    sched_save()
+    return {"ok": True, "id": sid}
+
+
+def sched_tick(now: Optional[float] = None, runner=None) -> List[Dict[str, Any]]:
+    """到点就跑。runner 可注入（测试用），默认走 cycle()。"""
+    now = now or time.time()
+    fired = []
+    for it in SCHED["items"]:
+        if not it.get("enabled"):
+            continue
+        if now - (it.get("last_run") or 0) < it["every_min"] * 60:
+            continue
+        it["last_run"] = now
+        it["runs"] = (it.get("runs") or 0) + 1
+        try:
+            if runner:
+                r = runner(it)
+            else:
+                r = cycle(it["prompt"], it.get("slots") or {},
+                          do_tool=it.get("do_tool", True))
+            it["last_result"] = ("ok=%s first_pass=%s task=%s"
+                                 % (r.get("ok"), r.get("first_pass"),
+                                    r.get("task_id", "")))[:200]
+            fired.append({"id": it["id"], "name": it["name"],
+                          "ok": bool(r.get("ok")), "task_id": r.get("task_id", "")})
+        except Exception as e:                            # noqa: BLE001
+            it["last_result"] = "error: %s: %s" % (type(e).__name__, str(e)[:150])
+            fired.append({"id": it["id"], "name": it["name"], "ok": False,
+                          "error": it["last_result"]})
+    if fired:
+        SCHED["ticks"] += 1
+        SCHED["last"] = round(now, 2)
+        sched_save()
+    return fired
+
+
+def sched_start(interval: int = 20) -> Dict[str, Any]:
+    """起一个后台线程巡检（20s 一次，粒度够用且几乎不耗资源）。"""
+    if SCHED["running"]:
+        return {"ok": True, "running": True, "note": "已经在跑了"}
+    sched_load()
+
+    def loop():
+        while SCHED["running"]:
+            try:
+                sched_tick()
+            except Exception:                             # noqa: BLE001
+                pass
+            time.sleep(max(5, interval))
+
+    SCHED["running"] = True
+    th = threading.Thread(target=loop, daemon=True, name="forge-sched")
+    th.start()
+    SCHED["_thread"] = th
+    return {"ok": True, "running": True, "interval": interval}
+
+
+def sched_stop() -> Dict[str, Any]:
+    SCHED["running"] = False
+    return {"ok": True, "running": False}
+
+
+def chat_with_role(role: str, message: str, slots: Optional[Dict] = None,
+                   model: str = "", task_id: str = "") -> Dict:
+    """对话框里选了哪个角色，就走哪条路。
+
+    用户要求：「我需要在对话框内可以选择跟哪一个模型对话」。
+    这不是"换个 prompt"——**每个角色的输入契约不同**：
+      · 指导模型：要需求（人话）
+      · 检查模型：要**待审的文件**（你贴一段文档进去）
+      · 优化模型：不看你的话，看运行数据
+      · 执行模型：还没接
+    所以这里必须按角色分流，而不是把同一句话塞给四个模型。
+    """
+    role = role or "guide"
+    if role == "executor":
+        return {"ok": False, "kind": "note", "role": role,
+                "reply": "执行模型还没接入 —— 它要能真的画图/布线/跑 EDA，"
+                         "不是聊天。现在它只接收指导文件当产物登记（见信息素板）。",
+                "elapsed_ms": 0}
+    if role == "checker":
+        if len((message or "").strip()) < 40:
+            return {"ok": False, "kind": "note", "role": role,
+                    "reply": "检查模型要看**待审的文件**。把文档正文贴进来（至少几十字），"
+                             "它才能挑毛病 —— 跟它聊天没意义，它是审判者不是顾问。",
+                    "elapsed_ms": 0}
+        r = audit(message, "（用户直接提交的文档，需求未知）", model=model, task_id=task_id)
+        r["role"] = role
+        r["kind"] = "audit"
+        return r
+    if role == "optimizer":
+        r = optimize(12, model=model, task_id=task_id)
+        r["role"] = role
+        r["kind"] = "optimize"
+        return r
+    r = ask(message, slots or {}, model=model, task_id=task_id)
+    r["role"] = "guide"
+    return r
 
 
 def watch_tick(now: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -761,7 +955,7 @@ def _cross_verify(md: str, issues: List[Dict], model: str) -> Dict[str, Any]:
 
 
 def audit(md: str, message: str, model: str = "", cross: bool = True,
-          cross_model: str = "") -> Dict:
+          cross_model: str = "", task_id: str = "") -> Dict:
     """检查模型开工：给指导模型的产出出审查报告。"""
     if not (md or "").strip():
         # ★ 空文档审出"0 意见"会被读成"通过"，这是最危险的假阳性，必须当场拦
@@ -773,6 +967,10 @@ def audit(md: str, message: str, model: str = "", cross: bool = True,
     _reset_calls()
     t0 = time.time()
     user = ("用户需求：%s\n\n待审文件（markdown）：\n%s" % (message, md[:9000]))
+    if task_id:
+        _ph = pheromone.digest(task_id, "checker")
+        if _ph:
+            user += "\n\n" + _ph
     out, used, err = _llm(AUDIT_SYSTEM, user, timeout=300, model=model,
                           thinking=True, max_tokens=8192)
     if err and ("EMPTY_CONTENT" in (err or "") or "TRUNCATED" in (err or "")):
@@ -820,8 +1018,20 @@ def audit(md: str, message: str, model: str = "", cross: bool = True,
     _record("audit", int((time.time() - t0) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used,
             first_pass=(rep["verdict"] == "pass"))
+    # ★ 交接：留下 verdict（优化模型靠它知道哪里常红）
+    if task_id:
+        try:
+            pheromone.leave(task_id, "checker", "verdict",
+                            {"verdict": rep["verdict"], "summary": rep["summary"],
+                             "issues": rep["issues"][:8],
+                             "cross": rep.get("cross") or {}},
+                            summary="审查：%s，意见 %d 条" % (rep["verdict"],
+                                                       len(rep["issues"])),
+                            confidence=0.85 if rep["verdict"] == "pass" else 0.95)
+        except Exception:                                 # noqa: BLE001
+            pass
     return {"ok": True, "model": used, "report": rep, "md": out,
-            "calls": list(CALLS), "usage": _u,
+            "calls": list(CALLS), "usage": _u, "task_id": task_id,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -851,7 +1061,7 @@ OPT_SYSTEM = """你是「优化模型」，负责让这个 agent 本身越来越
 {"summary":"一句话（必须提到最关键的那个数字）","suggestions":[{"priority":"P0","target":"...","why":"...","how":"...","verify":"..."}]}"""
 
 
-def optimize(window: int = 12, model: str = "") -> Dict:
+def optimize(window: int = 12, model: str = "", task_id: str = "") -> Dict:
     """优化模型开工：看运行数据，给 agent 自身的优化建议。"""
     if not model:
         model = pick_role_models().get("optimizer", "")
@@ -870,6 +1080,10 @@ def optimize(window: int = 12, model: str = "") -> Dict:
     }
     user = ("最近的运行数据（JSON）：\n%s\n\n请给出优化建议。" %
             json.dumps(data, ensure_ascii=False, indent=1))
+    if task_id:
+        _ph = pheromone.digest(task_id, "optimizer")
+        if _ph:
+            user += "\n\n" + _ph
     out, used, err = _llm(OPT_SYSTEM, user, timeout=300, model=model,
                           thinking=True, max_tokens=8192)
     if err and ("EMPTY_CONTENT" in (err or "") or "TRUNCATED" in (err or "")):
@@ -895,55 +1109,97 @@ def optimize(window: int = 12, model: str = "") -> Dict:
     _u = _total_usage()
     _record("optimize", int((time.time() - t0) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0, model=used)
+    # ★ 交接：留下 lesson（下次同类问题可以直接查）
+    if task_id and rep["suggestions"]:
+        try:
+            pheromone.leave(task_id, "optimizer", "lesson",
+                            {"suggestions": rep["suggestions"][:6],
+                             "summary": rep["summary"]},
+                            summary="优化建议 %d 条：%s" % (len(rep["suggestions"]),
+                                                     rep["summary"][:60]),
+                            confidence=0.7)
+        except Exception:                                 # noqa: BLE001
+            pass
     return {"ok": True, "model": used, "report": rep, "md": out,
-            "calls": list(CALLS), "usage": _u,
+            "calls": list(CALLS), "usage": _u, "task_id": task_id,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
 def cycle(message: str, slots: Dict[str, str], model: str = "",
-          round_no: int = 1, do_tool: bool = True) -> Dict:
+          round_no: int = 1, do_tool: bool = True, task_id: str = "") -> Dict:
     """★ 一次编排跑完四模型：指导出稿 → 检查审 → 优化给建议 → 有缺口就造工具。
 
     用户原话：「只要有一个模型动了，那么其它三个模型就会自动工作，完成他们的职责。」
-    所以这里不是"四个按钮"，是**一条链**。每一步的产物都留在返回里，可单独下钻。
+    所以这里不是"四个按钮"，是**一条链**。
 
-    失败不中断：检查挂了不影响出稿，优化挂了不影响检查 —— 但**失败原因必须回传**。
+    ★ 模型之间**不直接说话**，靠信息素板交接（forge/pheromone.py）：
+      每个角色开工前 `check_contract`（该读的齐了吗），干完 `check_delivery`（该留的留了吗）。
+      这样"交接什么"是**写死在契约里的**，不是靠 prompt 里喊"请把结果传给下一个"。
     """
     t0 = time.time()
-    out: Dict[str, Any] = {"steps": []}
+    tid = task_id or pheromone.new_task(message)
+    out: Dict[str, Any] = {"steps": [], "task_id": tid}
 
-    # ① 指导模型
-    d = ask(message, slots, model=model, round_no=round_no)
+    # ① 指导模型 —— 它不依赖上游，只需产出 spec + decision
+    d = ask(message, slots, model=model, round_no=round_no, task_id=tid)
     out["guide"] = d
     out["steps"].append({"role": "guide", "ok": d.get("kind") == "doc",
                          "ms": d.get("elapsed_ms"),
                          "note": "出稿 %d 字" % len(d.get("md") or "") if d.get("kind") == "doc"
-                                 else "转追问 %d 条" % len(d.get("questions") or [])})
+                                 else "转追问 %d 条" % len(d.get("questions") or []),
+                         "delivery": pheromone.check_delivery(tid, "guide")})
     if d.get("kind") != "doc":
         # 还没拍板完 —— 后面三步没东西可审，直接返回（这正是"问清楚再出稿"）
         out["ok"] = False
         out["stopped_at"] = "guide（还有未拍板项）"
+        out["pheromone"] = pheromone.stats(tid)
         out["elapsed_ms"] = int((time.time() - t0) * 1000)
         return out
 
     md = d.get("md") or ""
+    # 执行模型暂时不工作：把"文档"当作它的产物登记进板子，
+    # 否则检查模型会因缺 artifact 被闸门拦住（现在只有 3 个角色在岗）。
+    try:
+        pheromone.leave(tid, "executor", "artifact",
+                        {"kind": "doc", "chars": len(md), "note": "执行模型未接入，以指导文件代替产物"},
+                        summary="产物：指导文件 %d 字" % len(md), confidence=0.6)
+    except Exception:                                     # noqa: BLE001
+        pass
 
-    # ② 检查模型
-    a = audit(md, message)
+    # ② 检查模型 —— 开工前查契约（要 spec + artifact）
+    gate = pheromone.check_contract(tid, "checker")
+    out["gate_checker"] = gate
+    if not gate["ok"]:
+        out["ok"] = False
+        out["stopped_at"] = "checker 开工闸门：%s" % gate["note"]
+        out["pheromone"] = pheromone.stats(tid)
+        out["elapsed_ms"] = int((time.time() - t0) * 1000)
+        return out
+    a = audit(md, message, task_id=tid)
     out["checker"] = a
     rep = a.get("report") or {}
     out["steps"].append({"role": "checker", "ok": bool(a.get("ok")),
                          "ms": a.get("elapsed_ms"),
                          "note": "verdict=%s 意见%d条" % (rep.get("verdict"),
-                                                    len(rep.get("issues") or []))})
+                                                    len(rep.get("issues") or [])),
+                         "delivery": pheromone.check_delivery(tid, "checker")})
 
-    # ③ 优化模型
-    o = optimize(12, model="")
+    # ③ 优化模型 —— 开工前查契约（要 verdict）
+    gate2 = pheromone.check_contract(tid, "optimizer")
+    out["gate_optimizer"] = gate2
+    if not gate2["ok"]:
+        out["ok"] = True
+        out["stopped_at"] = "optimizer 开工闸门：%s" % gate2["note"]
+        out["pheromone"] = pheromone.stats(tid)
+        out["elapsed_ms"] = int((time.time() - t0) * 1000)
+        return out
+    o = optimize(12, model="", task_id=tid)
     out["optimizer"] = o
     orep = o.get("report") or {}
     out["steps"].append({"role": "optimizer", "ok": bool(o.get("ok")),
                          "ms": o.get("elapsed_ms"),
-                         "note": "建议 %d 条" % len(orep.get("suggestions") or [])})
+                         "note": "建议 %d 条" % len(orep.get("suggestions") or []),
+                         "delivery": pheromone.check_delivery(tid, "optimizer")})
 
     # ④ 工具自举：有缺口就让优化模型造一支（只造不装，装要人点）
     if do_tool:
@@ -970,6 +1226,7 @@ def cycle(message: str, slots: Dict[str, str], model: str = "",
     out["ok"] = True
     out["elapsed_ms"] = int((time.time() - t0) * 1000)
     out["first_pass"] = (rep.get("verdict") == "pass")
+    out["pheromone"] = pheromone.stats(tid)
     return out
 
 
@@ -1301,8 +1558,42 @@ def _system_prompt() -> str:
     )
 
 
+def _leave_guide_traces(task_id: str, message: str, slots: Dict[str, str],
+                        md: str) -> Dict[str, Any]:
+    """指导模型干完，按契约留下 spec + decision。
+
+    ★ 这里只写"下游需要的"，不写"我查了几条知识库" —— 那是日志，不是信息素。
+    """
+    if not task_id:
+        return {}
+    try:
+        # spec：已拍板的参数（这才是执行模型能直接用的东西）
+        specs = {k: v for k, v in (slots or {}).items() if not k.startswith("_")}
+        # decision：文档里 [我定] 的那些行 —— 谁定的、凭什么
+        decisions = [l.strip().lstrip("-*#> ").strip()[:200]
+                     for l in (md or "").splitlines() if "[我定]" in l][:8]
+        # open_risks：文档里明说给不出的
+        risks = [l.strip()[:160] for l in (md or "").splitlines()
+                 if "未覆盖" in l or "无依据" in l][:5]
+        spec_it = pheromone.leave(
+            task_id, "guide", "spec",
+            {"specs": specs, "open_risks": risks,
+             "doc_chars": len(md or ""), "requirement": message[:200]},
+            summary="规格：%s" % ("、".join("%s=%s" % (k, v) for k, v in list(specs.items())[:4])
+                                or "（无已定参数）"),
+            confidence=0.95 if not risks else 0.7)
+        if decisions:
+            pheromone.leave(task_id, "guide", "decision",
+                            {"decisions": decisions},
+                            summary="AI 自己拍的板 %d 条" % len(decisions),
+                            deps=[spec_it["id"]], confidence=0.8)
+        return {"spec": spec_it["id"], "n_decisions": len(decisions)}
+    except Exception as e:                                # noqa: BLE001
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+
 def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict],
-                 web: Optional[Dict[str, Any]] = None) -> str:
+                 web: Optional[Dict[str, Any]] = None, task_id: str = "") -> str:
     lines = ["用户需求：%s" % req, "", "已确认参数："]
     _auth = bool(slots.get("_authorize"))
     if slots:
@@ -1335,6 +1626,10 @@ def _user_prompt(req: str, slots: Dict[str, str], entries: List[Dict],
     mem = memory.context("guide", req, limit=6)
     if mem:
         lines += ["", mem]
+    if task_id:
+        ph = pheromone.digest(task_id, "guide")
+        if ph:
+            lines += ["", ph]
     lines += ["", "请按你自己的判断组织输出（结构、篇幅随需求与用户偏好）。"]
     return "\n".join(lines)
 
@@ -1425,7 +1720,7 @@ def _pend_to_questions(pend: List[str]) -> List[Dict]:
 
 
 def ask(message: str, slots: Dict[str, str], model: str = "",
-        thinking: bool = False, round_no: int = 1) -> Dict:
+        thinking: bool = False, round_no: int = 1, task_id: str = "") -> Dict:
     _reset_calls()
     t_all = time.time()
     stages: List[Dict] = []
@@ -1494,12 +1789,12 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
 
     t = time.time()
     md, used, err = _llm(_system_prompt(),
-                         _user_prompt(message, slots, entries, web),
+                         _user_prompt(message, slots, entries, web, task_id),
                          timeout=300, model=model, thinking=thinking, max_tokens=8192)
     if err and ("TRUNCATED" in (err or "") or "EMPTY_CONTENT" in (err or "")):
         # 思考把预算吃光 ⇒ 关掉思考再来一次，别让"被腰斩的文档"或"降级模板"冒充成果
         md, used2, err2 = _llm(_system_prompt(),
-                               _user_prompt(message, slots, entries, web),
+                               _user_prompt(message, slots, entries, web, task_id),
                                timeout=300, model=model, thinking=False, max_tokens=8192)
         err = err2 or ""
         used = used2 or used
@@ -1634,11 +1929,18 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     _record("ask", int((time.time() - t_all) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
             cite_ok=c.ok, model=used)
+    # ★ 交接：按契约留下 spec + decision（下游只读这些，不读我的思考过程）
+    _left = _leave_guide_traces(task_id, message, slots, md)
+    if _left and "spec" in _left:
+        stages.append(_stage("留信息素（spec/decision）", time.time(),
+                             spec=_left.get("spec"),
+                             decisions=_left.get("n_decisions", 0)))
     return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
             "calc": {"executed": calc_rows, "failed": calc_bad,
                      "mismatch": calc_mism},
-            "pending": pend, "is_draft": bool(pend),
+            "pending": pend, "is_draft": bool(pend), "task_id": task_id,
+            "pheromone": _left,
             "web": [{"title": w["title"], "url": w["url"]} for w in ((web or {}).get("results") or [])][:5],
             "elapsed_ms": int((time.time() - t_all) * 1000), "thinking": True}
 
@@ -1719,6 +2021,29 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"gaps": toolsmith.pending(),
                         "calc_total": len(calc.ALL),
                         "auto": sorted(getattr(calc, "EXTRA_NAMES", set()) or set())})
+        elif p == "/api/roles":
+            # 对话框里的角色选择器用这个
+            self._json(roles_payload())
+        elif p == "/api/pheromone":
+            # 信息素板：任务列表 / 某任务的板子 / 契约状态
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            tid = ""
+            for kv in q.split("&"):
+                if kv.startswith("task="):
+                    tid = urllib.request.unquote(kv.split("=", 1)[1])
+            if tid:
+                self._json({"task_id": tid, "board": pheromone.board(tid, include_pending=True),
+                            "stats": pheromone.stats(tid),
+                            "digest": {r: pheromone.digest(tid, r) for r in pheromone.ROLES}})
+            else:
+                tids = pheromone.tasks()
+                self._json({"tasks": tids[:20],
+                            "latest": pheromone.stats(tids[0]) if tids else None})
+        elif p == "/api/schedules":
+            self._json({"schedules": SCHED["items"], "running": SCHED["running"],
+                        "ticks": SCHED["ticks"], "last": SCHED["last"]})
+        elif p == "/api/registry":
+            self._json(registry_payload())
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1727,6 +2052,11 @@ class Handler(BaseHTTPRequestHandler):
         if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss",
                          "/api/audit", "/api/optimize",
                          "/api/tools/draft", "/api/tools/install", "/api/cycle",
+                         "/api/pheromone/approve", "/api/pheromone/consult",
+                         "/api/pheromone/reply", "/api/pheromone/revoke",
+                         "/api/schedules/add", "/api/schedules/toggle",
+                         "/api/schedules/del", "/api/registry/upsert",
+                         "/api/registry/toggle", "/api/registry/probe",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
             self._json({"error": "not found"}, 404)
             return
@@ -1738,9 +2068,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         msg = (body.get("message") or "").strip()
         # optimize 不需要用户消息（它看的是运行数据）；其余接口必须有
-        if (not msg and route not in ("/api/optimize", "/api/pref",
-                                      "/api/tools/draft", "/api/tools/install",
-                                      "/api/watch/start", "/api/watch/stop", "/api/watch/report")):
+        _NO_MSG = ("/api/optimize", "/api/pref", "/api/tools/draft", "/api/tools/install",
+                   "/api/pheromone/approve", "/api/pheromone/consult",
+                   "/api/pheromone/reply", "/api/pheromone/revoke",
+                   "/api/schedules/add", "/api/schedules/toggle", "/api/schedules/del",
+                   "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
+                   "/api/watch/start", "/api/watch/stop", "/api/watch/report")
+        if not msg and route not in _NO_MSG:
             self._json({"error": "empty message"}, 400)
             return
         try:
@@ -1771,6 +2105,54 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/optimize":
                 self._json(optimize(int(body.get("window") or 12), body.get("model") or ""))
+                return
+            if route == "/api/pheromone/approve":
+                self._json(pheromone.approve(body.get("task") or "",
+                                             body.get("id") or "",
+                                             ok=bool(body.get("ok", True))))
+                return
+            if route == "/api/pheromone/consult":
+                try:
+                    self._json(pheromone.consult(
+                        body.get("task") or "", body.get("from") or "checker",
+                        body.get("to") or "guide", body.get("question") or "",
+                        body.get("why") or ""))
+                except Exception as e:                    # noqa: BLE001
+                    self._json({"ok": False, "error": str(e)[:150]}, 400)
+                return
+            if route == "/api/pheromone/reply":
+                self._json(pheromone.reply(body.get("task") or "",
+                                           body.get("from") or "guide",
+                                           body.get("to_pid") or "",
+                                           body.get("answer") or ""))
+                return
+            if route == "/api/pheromone/revoke":
+                self._json(pheromone.revoke(body.get("task") or "",
+                                            body.get("id") or "",
+                                            body.get("why") or ""))
+                return
+            if route == "/api/schedules/add":
+                self._json(sched_add(body.get("name") or "", int(body.get("every_min") or 60),
+                                     body.get("prompt") or "", body.get("slots") or {},
+                                     bool(body.get("do_tool", True))))
+                return
+            if route == "/api/schedules/toggle":
+                self._json(sched_toggle(body.get("id") or "", bool(body.get("enabled", True))))
+                return
+            if route == "/api/schedules/del":
+                self._json(sched_del(body.get("id") or ""))
+                return
+            if route == "/api/registry/upsert":
+                self._json(registry.upsert(body.get("tool") or {}))
+                return
+            if route == "/api/registry/toggle":
+                self._json(registry.toggle(body.get("id") or "",
+                                           bool(body.get("enabled", True))))
+                return
+            if route == "/api/registry/probe":
+                t = next((x for x in registry.all_tools()
+                          if x["id"] == (body.get("id") or "")), None)
+                self._json(registry.probe(t) if t else {"ok": False, "error": "没有这个工具"})
                 return
             if route == "/api/cycle":
                 # ★ 一次跑完四模型（指导→检查→优化→造工具）
@@ -1805,10 +2187,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/clarify":
                 self._json(clarify(msg, mdl))
+            elif (body.get("role") or "guide") != "guide":
+                # ★ 对话框里选了别的角色 —— 按角色分流（每个角色输入契约不同）
+                self._json(chat_with_role(body.get("role") or "guide", msg,
+                                          body.get("slots") or {}, mdl,
+                                          body.get("task") or ""))
             else:
                 self._json(ask(msg, body.get("slots") or {}, mdl,
                                thinking=bool(body.get("thinking")),
-                               round_no=int(body.get("round") or 1)))
+                               round_no=int(body.get("round") or 1),
+                               task_id=body.get("task") or ""))
         except Exception as e:                                # noqa: BLE001
             self._json({"error": "%s: %s" % (type(e).__name__, str(e)[:200])}, 500)
 
@@ -1825,6 +2213,9 @@ def main(argv=None) -> int:
     print("  记忆：%s" % memory.stats())
     watch_start(300)
     print("  监控：已启动（每 300s 巡检一次；POST /api/watch/report 出日报）")
+    _s = sched_start(20)
+    print("  定时任务：%s（%d 条已登记）"
+          % ("已启动，每 20s 巡检" if _s.get("ok") else "未启动", len(sched_load())))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

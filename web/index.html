@@ -71,7 +71,49 @@
         padding:6px 11px;font-size:12.5px;cursor:pointer;transition:.15s}
   .chip:hover{border-color:var(--accent);color:var(--accent-ink);background:var(--accent-2)}
 
-  .composer{border-top:1px solid var(--line); padding:12px 14px; display:flex; gap:10px; align-items:flex-end; background:#fff}
+  .composer{border-top:1px solid var(--line); padding:10px 12px 12px; background:#fff}
+  .composer textarea{width:100%;border:1px solid var(--line-strong);border-radius:10px;
+    padding:9px 11px;font:inherit;font-size:13.5px;line-height:1.55;resize:vertical;
+    min-height:52px;max-height:180px;outline:none;color:var(--ink)}
+  .composer textarea:focus{border-color:var(--accent)}
+  /* ★ 工具栏：照 WorkBuddy 那排 —— 左边"跟谁说话/挂什么"，右边"模型/发送" */
+  .cbar{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .cbar .grow{flex:1}
+  .icobtn{width:28px;height:28px;border:1px solid var(--line-strong);background:#fff;
+    border-radius:8px;cursor:pointer;display:grid;place-items:center;font-size:14px;
+    color:var(--ink-2);padding:0}
+  .icobtn:hover{border-color:var(--accent);color:var(--accent-ink)}
+  .icobtn.on{background:var(--accent-2);border-color:var(--accent);color:var(--accent-ink)}
+  .rolesel{border:1px solid var(--line-strong);border-radius:8px;padding:4px 8px;
+    font-size:12.5px;background:#fff;color:var(--ink);cursor:pointer;max-width:190px}
+  .rolesel:focus{outline:none;border-color:var(--accent)}
+  .attachlist{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+  .attag{display:inline-flex;align-items:center;gap:5px;background:#eef7f5;border:1px solid #cfeae5;
+    color:var(--accent-ink);border-radius:6px;padding:2px 7px;font-size:11.5px}
+  .attag b{font-weight:600}
+  .attag span{cursor:pointer;color:var(--muted)}
+  /* 侧栏面板（工具/定时/信息素） */
+  .panel{margin:10px 0;border:1px solid #e3efef;border-radius:10px;background:#fbfefd;padding:10px 12px}
+  .panel h4{margin:0 0 8px;font-size:13px;color:var(--ink);display:flex;align-items:center;gap:8px}
+  .panel h4 .x{margin-left:auto;cursor:pointer;color:var(--muted);font-weight:400;font-size:15px}
+  .panel .row{display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed #e6f0ef;
+    font-size:12.5px;flex-wrap:wrap}
+  .panel .row:first-of-type{border-top:0}
+  .panel .row .nm{font-weight:600;color:var(--ink)}
+  .panel .row .k{font-size:11px;color:var(--muted);border:1px solid var(--line);
+    border-radius:4px;padding:0 4px}
+  .panel .row .grow{flex:1;min-width:0}
+  .panel input[type=text],.panel input[type=number],.panel textarea,.panel select{
+    border:1px solid var(--line-strong);border-radius:7px;padding:4px 7px;font:inherit;
+    font-size:12px;background:#fff;color:var(--ink);max-width:100%}
+  .panel button.mini{border:1px solid var(--line-strong);background:#fff;border-radius:7px;
+    padding:3px 8px;font-size:11.5px;cursor:pointer;color:var(--ink-2)}
+  .panel button.mini:hover{border-color:var(--accent);color:var(--accent-ink)}
+  .panel .tag{font-size:10.5px;border-radius:4px;padding:0 5px;background:#eef3f5;color:var(--muted)}
+  .panel .tag.ok{background:var(--accent-2);color:var(--accent-ink)}
+  .panel .tag.no{background:var(--warn-bg);color:var(--warn)}
+  .ph-item{border-left:3px solid var(--accent);padding:3px 0 3px 9px;margin:5px 0;font-size:12px}
+  .ph-item .h{color:var(--muted);font-size:11px}
   textarea{flex:1; resize:none; border:1px solid var(--line-strong); border-radius:12px; padding:10px 12px;
            font:inherit; color:var(--ink); background:#fbfdfd; outline:none; min-height:44px; max-height:120px}
   textarea:focus{border-color:var(--accent); background:#fff; box-shadow:0 0 0 3px rgba(15,155,142,.10)}
@@ -212,8 +254,8 @@
     <div class="mark">铸</div>
     <div class="brand">铸板 Forge<small>原理图设计助手 · 输出设计指导文件</small></div>
     <div class="pick" id="pick" style="display:none">
-      <label>指导模型</label>
-      <select id="model"></select>
+      <label>模型</label>
+      <select id="modelOld" style="display:none"></select>
     </div>
     <div class="pick" id="prefbox" style="display:none">
       <label>风格</label>
@@ -254,8 +296,20 @@
         <button class="chip">24V 输入的继电器驱动板，带光耦隔离</button>
       </div>
       <div class="composer">
-        <textarea id="input" rows="1" placeholder="例如：Type-C 供电、锂电充电、3.3V MCU、I²C 传感器…"></textarea>
-        <button class="send" id="send">生成</button>
+        <textarea id="input" rows="2" placeholder="说需求，或贴一段文档让检查模型审…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="cbar">
+          <button class="icobtn" id="btnAttach" title="附加文件（把内容带进对话）">＋</button>
+          <select class="rolesel" id="role" title="跟哪一个模型对话"></select>
+          <button class="icobtn" id="btnTools" title="工具 / Skill / MCP（按角色授权）">⚙</button>
+          <button class="icobtn" id="btnSched" title="定时任务">⏱</button>
+          <button class="icobtn" id="btnPh" title="信息素板：四个模型靠这个交接">🐜</button>
+          <div class="grow"></div>
+          <select id="model" title="用哪个大模型"></select>
+          <button class="send" id="send">发送</button>
+        </div>
+        <div class="attachlist" id="attachList"></div>
+        <input type="file" id="filePick" multiple style="display:none">
+        <div id="panelBox"></div>
       </div>
     </section>
 
@@ -877,10 +931,33 @@ const SERVED = location.protocol.indexOf("http") === 0;
   }).catch(() => {});
 
   fetch("/api/models").then(r => r.json()).then(m => {
-    const sel = document.getElementById("model"), box = document.getElementById("pick");
+    const sel = document.getElementById("model");
     if (!sel || !m.models) return;
     sel.innerHTML = m.models.map(x => `<option value="${x.id}">${x.label}</option>`).join("");
-    box.style.display = "flex";
+  }).catch(() => {});
+  // ★ 角色选择器：对话框里决定"跟哪一个模型说话"
+  fetch("/api/roles").then(r => r.json()).then(d => {
+    const sel = document.getElementById("role");
+    if (!sel) return;
+    sel.innerHTML = (d.roles || []).map(r =>
+      `<option value="${r.id}">${r.label} · ${r.model || "-"}</option>`).join("");
+    sel.value = d.default || "guide";
+    ROLE_INFO = {};
+    (d.roles || []).forEach(r => { ROLE_INFO[r.id] = r; });
+    sel.onchange = () => {
+      const r = ROLE_INFO[sel.value] || {};
+      const box = document.getElementById("input");
+      if (box) {
+        box.placeholder = sel.value === "checker"
+          ? "把待审的文档正文贴进来（检查模型只挑毛病，不陪聊）"
+          : sel.value === "optimizer"
+          ? "优化模型不看你说什么，它看运行数据 —— 直接点发送即可"
+          : sel.value === "executor"
+          ? "执行模型还没接入（要能真的画图/布线）"
+          : "说需求，或贴一段文档让检查模型审…（Enter 发送，Shift+Enter 换行）";
+      }
+      renderPanel("");     // 换角色时关掉旧面板（工具列表按角色不同）
+    };
   }).catch(() => {});
   fetch("/api/health").then(r => r.json()).then(h => {
     el.innerHTML = '<span class="dot"></span>已连后端 · 知识库 ' + h.kb + ' 条 · 计算器 ' + h.calc + ' 支'
@@ -889,6 +966,233 @@ const SERVED = location.protocol.indexOf("http") === 0;
 })();
 let LAST_MD = "";
 let LAST_REQ = "", LAST_SLOTS = {}, LAST_MODEL = "";
+let ROLE_INFO = {}, ATTACH = [], CUR_TASK = "";
+
+/* ══ 侧栏面板：工具 / 定时任务 / 信息素板 ══ */
+function renderPanel(which) {
+  const box = document.getElementById("panelBox");
+  if (!box) return;
+  if (box.dataset.which === which) { box.innerHTML = ""; box.dataset.which = ""; return; }
+  box.dataset.which = which;
+  if (which === "tools") return renderTools(box);
+  if (which === "sched") return renderSched(box);
+  if (which === "ph") return renderPheromone(box);
+  box.innerHTML = "";
+}
+
+async function renderTools(box) {
+  const role = (document.getElementById("role") || {}).value || "guide";
+  box.innerHTML = `<div class="panel"><h4>工具 / Skill / MCP<span class="x" data-x>×</span></h4>
+    <p class="hint">加载中…</p></div>`;
+  try {
+    const d = await (await fetch("/api/registry")).json();
+    const mine = new Set(d.by_role[role] || []);
+    const rows = (d.tools || []).map(t => {
+      const has = mine.has(t.id);
+      return `<div class="row">
+        <span class="nm">${esc(t.label || t.id)}</span>
+        <span class="k">${esc(t.kind)}</span>
+        <span class="grow muted" style="font-size:11.5px">${esc((t.desc || "").slice(0, 60))}</span>
+        ${has ? `<span class="tag ok">已授权</span>` : `<span class="tag">未授权</span>`}
+        ${t.enabled ? `<span class="tag ok">开</span>` : `<span class="tag no">关</span>`}
+        <button class="mini" data-tog="${esc(t.id)}" data-on="${t.enabled ? "0" : "1"}">
+          ${t.enabled ? "关掉" : "开启"}</button>
+        <button class="mini" data-probe="${esc(t.id)}">探活</button>
+      </div>`;
+    }).join("");
+    box.innerHTML = `<div class="panel"><h4>工具 / Skill / MCP · 当前角色 ${esc(role)}
+        <span class="x" data-x>×</span></h4>
+      <p class="hint" style="margin:0 0 8px">工具是**按角色授权**的：指导模型不该有"改文件"的能力，
+        检查模型不该能改代码（能改就能自证清白）。CLI 只许白名单命令。</p>
+      ${rows}
+      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px">
+        <b style="font-size:12px">挂一个 MCP 服务器</b>
+        <input type="text" id="mcpCmd" placeholder="命令，如 npx" style="width:110px">
+        <input type="text" id="mcpArgs" placeholder="参数，如 -y @modelcontextprotocol/server-filesystem" style="flex:1;min-width:180px">
+        <button class="mini" id="mcpAdd">登记</button>
+        <span class="hint" id="mcpMsg"></span>
+      </div>
+      <p class="hint" style="margin:6px 0 0">白名单命令：${esc((d.cli_allow || []).join(" / "))}</p>
+    </div>`;
+    box.querySelector("[data-x]").onclick = () => renderPanel("");
+    box.querySelectorAll("[data-tog]").forEach(b => b.onclick = async () => {
+      await fetch("/api/registry/toggle", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: b.dataset.tog, enabled: b.dataset.on === "1" })
+      });
+      renderPanel(""); renderPanel("tools");
+    });
+    box.querySelectorAll("[data-probe]").forEach(b => b.onclick = async () => {
+      b.textContent = "…";
+      const r = await (await fetch("/api/registry/probe", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: b.dataset.probe })
+      })).json();
+      b.textContent = r.ok ? "可用" : "不可用";
+      b.title = JSON.stringify(r).slice(0, 300);
+    });
+    const add = box.querySelector("#mcpAdd");
+    if (add) add.onclick = async () => {
+      const cmd = box.querySelector("#mcpCmd").value.trim();
+      const args = box.querySelector("#mcpArgs").value.trim().split(/\s+/).filter(Boolean);
+      const r = await (await fetch("/api/registry/upsert", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: { id: "mcp." + (args[0] || cmd).replace(/[^a-zA-Z0-9]/g, "").slice(0, 20),
+          kind: "mcp", label: "MCP: " + (args[0] || cmd), command: cmd, args,
+          roles: [role], enabled: false, desc: "stdio MCP 服务器" } })
+      })).json();
+      box.querySelector("#mcpMsg").textContent = r.ok ? "已登记，点「开启」后可用" : (r.error || "失败");
+    };
+  } catch (e) {
+    box.innerHTML = `<div class="panel"><h4>工具<span class="x" data-x>×</span></h4>
+      <p class="hint">读注册表失败：${esc(String(e.message || e))}</p></div>`;
+    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+  }
+}
+
+async function renderSched(box) {
+  box.innerHTML = `<div class="panel"><h4>定时任务<span class="x" data-x>×</span></h4>
+    <p class="hint">加载中…</p></div>`;
+  try {
+    const d = await (await fetch("/api/schedules")).json();
+    const items = (d.schedules || []).map(s => `<div class="row">
+        <span class="nm">${esc(s.name)}</span>
+        <span class="k">每 ${s.every_min} 分钟</span>
+        ${s.enabled ? `<span class="tag ok">开</span>` : `<span class="tag no">停</span>`}
+        <span class="grow muted" style="font-size:11px">${esc(s.last_result || "还没跑过")}</span>
+        <span class="k">${s.runs || 0} 次</span>
+        <button class="mini" data-st="${esc(s.id)}" data-on="${s.enabled ? "0" : "1"}">
+          ${s.enabled ? "停" : "开"}</button>
+        <button class="mini" data-sd="${esc(s.id)}">删</button>
+      </div>`).join("") || `<p class="hint">还没有定时任务。</p>`;
+    box.innerHTML = `<div class="panel"><h4>定时任务 ${d.running ? '<span class="tag ok">巡检中</span>' : '<span class="tag no">已停</span>'}
+        <span class="x" data-x>×</span></h4>
+      ${items}
+      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px;flex-direction:column;align-items:stretch;gap:6px">
+        <b style="font-size:12px">加一条</b>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input type="text" id="scName" placeholder="名字" style="width:110px">
+          <input type="number" id="scEvery" value="60" min="1" style="width:80px"> 分钟
+          <input type="text" id="scPrompt" placeholder="要跑的需求（会走完整四模型链）" style="flex:1;min-width:220px">
+          <button class="mini" id="scAdd">加上</button>
+        </div>
+        <span class="hint" id="scMsg"></span>
+      </div>
+    </div>`;
+    box.querySelector("[data-x]").onclick = () => renderPanel("");
+    box.querySelectorAll("[data-st]").forEach(b => b.onclick = async () => {
+      await fetch("/api/schedules/toggle", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: b.dataset.st, enabled: b.dataset.on === "1" })
+      });
+      renderPanel(""); renderPanel("sched");
+    });
+    box.querySelectorAll("[data-sd]").forEach(b => b.onclick = async () => {
+      await fetch("/api/schedules/del", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: b.dataset.sd })
+      });
+      renderPanel(""); renderPanel("sched");
+    });
+    box.querySelector("#scAdd").onclick = async () => {
+      const r = await (await fetch("/api/schedules/add", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: box.querySelector("#scName").value,
+          every_min: +box.querySelector("#scEvery").value || 60,
+          prompt: box.querySelector("#scPrompt").value
+        })
+      })).json();
+      box.querySelector("#scMsg").textContent = r.ok ? "已加，到点会自动跑" : (r.error || "失败");
+      if (r.ok) setTimeout(() => { renderPanel(""); renderPanel("sched"); }, 500);
+    };
+  } catch (e) {
+    box.innerHTML = `<div class="panel"><h4>定时任务<span class="x" data-x>×</span></h4>
+      <p class="hint">读取失败：${esc(String(e.message || e))}</p></div>`;
+    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+  }
+}
+
+async function renderPheromone(box) {
+  box.innerHTML = `<div class="panel"><h4>信息素板<span class="x" data-x>×</span></h4>
+    <p class="hint">加载中…</p></div>`;
+  try {
+    const d = await (await fetch("/api/pheromone")).json();
+    const latest = d.latest;
+    if (!latest) {
+      box.innerHTML = `<div class="panel"><h4>信息素板<span class="x" data-x>×</span></h4>
+        <p class="hint">还没有任务板 —— 跑一次生成就有了。</p></div>`;
+      box.querySelector("[data-x]").onclick = () => renderPanel("");
+      return;
+    }
+    const tid = latest.task_id;
+    const full = await (await fetch("/api/pheromone?task=" + encodeURIComponent(tid))).json();
+    const items = (full.board || []).slice(-14).map(x => `
+      <div class="ph-item" style="border-left-color:${x.status === "pending" ? "var(--warn)" : "var(--accent)"}">
+        <div class="h">[${esc(x.kind)}] ${esc(x.from)} → ${esc(x.to || "所有下游")}
+          · 可信度 ${x.confidence}${x.status === "pending" ? " · <b>待你批准</b>" : ""}</div>
+        <div>${esc(x.summary || x.id)}</div>
+        ${x.status === "pending"
+          ? `<button class="mini" data-ap="${esc(x.id)}">批准</button>
+             <button class="mini" data-rj="${esc(x.id)}">驳回</button>` : ""}
+      </div>`).join("") || `<p class="hint">板子还是空的。</p>`;
+    const gates = Object.entries(latest.contracts || {}).map(([r, g]) =>
+      `<span class="tag ${g.ok ? "ok" : "no"}">${r}: ${g.ok ? "可开工" : "缺 " + (g.missing || []).join("/")}</span>`
+    ).join(" ");
+    box.innerHTML = `<div class="panel"><h4>信息素板 · ${esc(tid)}
+        <span class="x" data-x>×</span></h4>
+      <p class="hint" style="margin:0 0 8px">
+        <b>模型之间不说话</b>，靠这块板交接：上游留结构化痕迹，下游只读它需要的。
+        上游一变，依赖它的痕迹就<b>蒸发</b>（这就是不会拿着过期规格干活的原因）。
+      </p>
+      <div style="margin-bottom:8px">${gates}</div>
+      ${items}
+      <div class="row" style="border-top:1px solid var(--line);margin-top:6px;padding-top:8px">
+        <b style="font-size:12px">让两个角色对话（须你批准）</b>
+        <select id="phFrom" class="rolesel"><option value="checker">检查模型</option>
+          <option value="optimizer">优化模型</option><option value="guide">指导模型</option></select>
+        <span>问</span>
+        <select id="phTo" class="rolesel"><option value="guide">指导模型</option>
+          <option value="checker">检查模型</option><option value="optimizer">优化模型</option></select>
+        <input type="text" id="phQ" placeholder="要问什么" style="flex:1;min-width:160px">
+        <button class="mini" id="phAsk">申请</button>
+      </div>
+      <span class="hint" id="phMsg"></span>
+    </div>`;
+    box.querySelector("[data-x]").onclick = () => renderPanel("");
+    box.querySelectorAll("[data-ap]").forEach(b => b.onclick = async () => {
+      await fetch("/api/pheromone/approve", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: tid, id: b.dataset.ap, ok: true })
+      });
+      renderPanel(""); renderPanel("ph");
+    });
+    box.querySelectorAll("[data-rj]").forEach(b => b.onclick = async () => {
+      await fetch("/api/pheromone/approve", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: tid, id: b.dataset.rj, ok: false })
+      });
+      renderPanel(""); renderPanel("ph");
+    });
+    box.querySelector("#phAsk").onclick = async () => {
+      const r = await (await fetch("/api/pheromone/consult", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task: tid, from: box.querySelector("#phFrom").value,
+          to: box.querySelector("#phTo").value, question: box.querySelector("#phQ").value
+        })
+      })).json();
+      box.querySelector("#phMsg").textContent = r.ok === false
+        ? (r.error || "失败") : "已提交，等你在上面点「批准」对方才看得到";
+      if (r.id) setTimeout(() => { renderPanel(""); renderPanel("ph"); }, 600);
+    };
+  } catch (e) {
+    box.innerHTML = `<div class="panel"><h4>信息素板<span class="x" data-x>×</span></h4>
+      <p class="hint">读取失败：${esc(String(e.message || e))}</p></div>`;
+    const x = box.querySelector("[data-x]"); if (x) x.onclick = () => renderPanel("");
+  }
+}
+
 
 async function apiClarify(message, model) {
   const r = await fetch("/api/clarify", {
@@ -1181,15 +1485,52 @@ function showDoc(d, bubble) {
 }
 
 async function generate(req) {
-  addMsg("me", esc(req));
+  // ★ 附件内容并进请求；并进后清空，避免下一轮重复带上
+  const _att = attachText();
+  if (_att) { req = req + _att; attachClear(); }
+  const _role = (document.getElementById("role") || {}).value || "guide";
+  const _roleLabel = (ROLE_INFO[_role] || {}).label || "指导模型";
+  addMsg("me", esc(req.length > 600 ? req.slice(0, 600) + " …（已含附件）" : req));
   pushHist("me", req);
   input.value = "";                       // ★ bug 修复：发送后立刻清空输入框
   input.style.height = "auto";
   const t = addMsg("forge", "");
   const bubble = t.querySelector(".bubble");
-  const tk = ticker("正在思考：检索知识库 → 查复用 → 判断槽位");
+  const tk = ticker(_role === "guide"
+    ? "正在思考：检索知识库 → 查复用 → 判断槽位"
+    : `${_roleLabel}正在干活…`);
   bubble.innerHTML = ""; bubble.appendChild(tk);
   send.disabled = true;
+
+  // 非指导模型：走角色分流（检查模型要文档、优化模型看数据）
+  if (SERVED && _role !== "guide") {
+    try {
+      const mdl = (document.getElementById("model") || {}).value || "";
+      const d = await (await fetch("/api/ask", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: req, role: _role, model: mdl, task: CUR_TASK })
+      })).json();
+      tk.stop();
+      if (d.reply) {
+        bubble.innerHTML = `<p>${esc(d.reply)}</p>`;
+      } else if (d.kind === "audit") {
+        bubble.innerHTML = reportHtml(d, null) + stagesHtml(d);
+      } else if (d.kind === "optimize") {
+        bubble.innerHTML = reportHtml(null, d) + stagesHtml(d);
+      } else if (d.kind === "doc") {
+        showDoc(d, bubble);
+      } else {
+        bubble.innerHTML = `<p class="hint">${esc(JSON.stringify(d).slice(0, 300))}</p>`;
+      }
+      send.disabled = false;
+      return;
+    } catch (e) {
+      tk.stop();
+      bubble.innerHTML = `<p class="hint">后端出错：${esc(String(e.message || e))}</p>`;
+      send.disabled = false;
+      return;
+    }
+  }
 
   if (SERVED) {
     try {
@@ -1405,6 +1746,64 @@ input.addEventListener("input", () => {
   input.style.height = Math.min(input.scrollHeight, 120) + "px";
 });
 document.querySelectorAll(".chip").forEach(c => c.onclick = () => { input.value = c.textContent; generate(c.textContent); });
+
+/* ══ 工具栏：附件 / 工具 / 定时 / 信息素 ══ */
+(function wireBar() {
+  const bT = document.getElementById("btnTools");
+  const bS = document.getElementById("btnSched");
+  const bP = document.getElementById("btnPh");
+  const bA = document.getElementById("btnAttach");
+  const fp = document.getElementById("filePick");
+  const list = document.getElementById("attachList");
+  const mark = (btn, on) => { if (btn) btn.classList.toggle("on", on); };
+
+  if (bT) bT.onclick = () => { const on = bT.classList.contains("on"); renderPanel("tools"); mark(bT, !on); mark(bS, false); mark(bP, false); };
+  if (bS) bS.onclick = () => { const on = bS.classList.contains("on"); renderPanel("sched"); mark(bS, !on); mark(bT, false); mark(bP, false); };
+  if (bP) bP.onclick = () => { const on = bP.classList.contains("on"); renderPanel("ph"); mark(bP, !on); mark(bT, false); mark(bS, false); };
+
+  // 附件：文本文件读进对话，二进制只记名字（不假装能读）
+  if (bA && fp) {
+    bA.onclick = () => fp.click();
+    fp.onchange = () => {
+      [...(fp.files || [])].forEach(f => {
+        const isText = /\.(md|txt|csv|json|py|js|ts|c|cpp|h|hpp|v|sv|sch|kicad_sch|ini|cfg|log)$/i.test(f.name)
+          || f.type.startsWith("text/");
+        if (!isText) { ATTACH.push({ name: f.name, text: "" }); }
+        else {
+          const r = new FileReader();
+          r.onload = () => { ATTACH.push({ name: f.name, text: String(r.result || "").slice(0, 20000) }); drawAttach(); };
+          r.readAsText(f, "utf-8");
+          return;
+        }
+        drawAttach();
+      });
+      fp.value = "";
+    };
+  }
+  function drawAttach() {
+    if (!list) return;
+    list.innerHTML = ATTACH.map((a, i) =>
+      `<span class="attag"><b>${esc(a.name)}</b>${a.text ? "" : "（非文本，只传文件名）"}
+        <span data-ai="${i}">×</span></span>`).join("");
+    list.querySelectorAll("[data-ai]").forEach(x => x.onclick = () => {
+      ATTACH.splice(+x.dataset.ai, 1); drawAttach();
+    });
+  }
+  drawAttach();
+})();
+
+/* 附件内容拼进请求（独立函数，方便测；不挂 window） */
+function attachText() {
+  return ATTACH.map(a =>
+    a.text ? `\n\n--- 附件 ${a.name} ---\n${a.text}`
+           : `\n\n（附件 ${a.name}：非文本文件，未读取内容）`).join("");
+}
+function attachClear() {
+  ATTACH = [];
+  const list = document.getElementById("attachList");
+  if (list) list.innerHTML = "";
+}
+
 
 document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
   document.querySelectorAll(".tab").forEach(x => x.classList.remove("on"));

@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+"""forge.pheromone —— 四模型交接：**信息素，不是报告**
+
+用户原话（2026-12-09）：
+  「四个模型之间靠什么交接工作呢？我之前看到一个蚂蚁的工作流程，
+    一只蚂蚁干完活后会留下信息素给下一只蚂蚁，两只蚂蚁不需要报告沟通，
+    只看留下的信息就知道该怎么做。所以我需要 agent 的内部工作流是这种模式。」
+
+这个类比在生物学里叫 **stigmergy（共识主动性）**：个体不直接通信，
+通过改变环境留下痕迹，后来者读环境。蚂蚁、白蚁筑巢都是这个机制。
+
+为什么四模型必须用这个，而不是"互相发消息"：
+  · **省 token**：模型间对话要来回好几轮，信息素只写一次、只读一次
+  · **不失真**：对话是散文，下游要重新理解；信息素是**结构化字段**，直接可用
+  · **可审计**：谁在什么时候留下什么，一条条列得出来
+  · **可失效**：这是关键 —— 真信息素会挥发。上游改了，下游的旧信息自动作废，
+    不会出现"拿着过期规格干活"
+
+═══════════════════════════════════════════════════════════════
+三条铁律（违反就不是信息素，是日志）
+═══════════════════════════════════════════════════════════════
+1. **只写"下一个角色需要的"，不写"我做了什么"**
+   ✗ {"做了什么":"我查了 6 条知识库"}      ← 这是日志，下游不需要
+   ✓ {"specs":{"layers":"2层"}, "must_hold":[...]}  ← 这是契约，下游直接用
+
+2. **必须声明依赖**（deps）
+   一条 spec 若依赖用户确认的 5 个参数，就要记下它们。参数一变，这条 spec 蒸发。
+
+3. **必须给可信度**（confidence 0~1）
+   下游据此决定要不要复核。0.6 以下的结论，检查模型必须重算。
+
+═══════════════════════════════════════════════════════════════
+与"记忆"的区别（别做成两套重复的东西）
+═══════════════════════════════════════════════════════════════
+  记忆 `.forge_memory/<role>.jsonl` —— 角色**自己**的经历，跨任务，用于"带着经验思考"
+  信息素 `.forge_memory/pheromone/<task>.jsonl` —— **一次任务内**的交接痕迹，任务结束归档
+
+═══════════════════════════════════════════════════════════════
+跨角色对话：只能"申请"，不能直接说
+═══════════════════════════════════════════════════════════════
+用户要求：「可以提出对话交流或者报告交流的请求给用户，同意后可以沟通。」
+所以 `consult()` 只留一条 status=pending 的信息素，**不会**自动唤醒对方。
+用户批准（approve）后才转 approved，对方下次开工时读到它才回答。
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ROOT = Path(os.environ.get("FORGE_MEMORY_DIR")
+            or (Path(__file__).resolve().parents[1] / ".forge_memory")) / "pheromone"
+
+ROLES = ("guide", "executor", "checker", "optimizer")
+
+# ═══════════════════════════════════════════════════════════════
+# 交接契约：谁需要什么、谁必须留下什么
+#   这是整套机制的核心 —— 不写契约，信息素就退化成"随便记点啥"。
+# ═══════════════════════════════════════════════════════════════
+CONTRACTS: Dict[str, Dict[str, List[str]]] = {
+    "guide": {
+        # 指导模型不依赖上游（它面对的是人）
+        "needs": [],
+        # 必须留下：规格（可执行）+ 假设（供下游证伪）+ 决策（谁定的、凭什么）
+        "leaves": ["spec", "decision"],
+    },
+    "executor": {
+        # 执行模型只要规格和假设，**不要**指导模型的思考过程
+        "needs": ["spec"],
+        "leaves": ["artifact", "gate_result"],
+    },
+    "checker": {
+        # 检查模型要"规格 + 产物"才能对照审
+        "needs": ["spec", "artifact"],
+        "leaves": ["verdict"],
+    },
+    "optimizer": {
+        # 优化模型要判据结果，才能知道哪里常红
+        "needs": ["verdict"],
+        "leaves": ["lesson"],
+    },
+}
+
+# 每种信息素的"下游该怎么读" —— 写进 prompt，让模型知道哪些字段是给它用的
+KIND_DOC = {
+    "requirement": "用户原话：**未加工输入**，不是可执行规格（别拿它当 spec 开工）",
+    "spec": "可执行规格：每个参数都已定值，未定的不许出现（要写进 open_risks）",
+    "decision": "决策：谁定的（user/ai）、依据、代价、可否推翻",
+    "assumption": "假设：下游可以证伪的命题，附'如果错了会怎样'",
+    "artifact": "产物：文件路径/网表/几何数据，以及生成它的工具与版本",
+    "gate_result": "判据结果：ERC/DRC/重叠/网表一致性，逐项 pass/fail + 证据",
+    "verdict": "审查结论：pass/rework + 缺陷清单（定位到原文 + 处方）",
+    "lesson": "经验：症状 → 根因 → 改法 → 适用条件",
+    "tool_gap": "缺工具：名字｜公式｜参数｜为什么要",
+    "consult": "跨角色提问（**须用户批准**，未批准前对方看不到）",
+    "consult_reply": "对上一条 consult 的回答",
+}
+
+
+def _task_path(task_id: str) -> Path:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    return ROOT / ("%s.jsonl" % task_id)
+
+
+def new_task(requirement: str = "") -> str:
+    """开一个新任务板。任务号带时间戳，便于按时间归档与蒸发。"""
+    tid = "T-%s-%s" % (time.strftime("%m%d%H%M"), uuid.uuid4().hex[:4])
+    _task_path(tid).touch()
+    if requirement:
+        # ★ 用户原话是 `requirement` 不是 `spec`：
+        #   前者是**未加工输入**，后者是**可执行规格**（每个参数都定值了）。
+        #   混成一个 kind，执行模型会以为"用户说了一句就能开工"。
+        leave(tid, "user", "requirement", {"raw": requirement},
+              summary="用户需求原话", confidence=1.0)
+    return tid
+
+
+def _next_id(task_id: str) -> str:
+    n = sum(1 for _ in _task_path(task_id).open(encoding="utf-8")) if \
+        _task_path(task_id).is_file() else 0
+    return "P-%04d" % (n + 1)
+
+
+def leave(task_id: str, from_role: str, kind: str, payload: Dict[str, Any],
+          summary: str = "", deps: Optional[List[str]] = None,
+          confidence: float = 1.0, needs_approval: bool = False,
+          to_role: str = "") -> Dict[str, Any]:
+    """留下一条信息素。**这是唯一的交接通道。**"""
+    if from_role not in ROLES + ("user",):
+        raise ValueError("未知来源：%s" % from_role)
+    item = {
+        "id": _next_id(task_id),
+        "ts": round(time.time(), 2),
+        "task_id": task_id,
+        "from": from_role,
+        "to": to_role,
+        "kind": kind,
+        "payload": payload,
+        "summary": str(summary)[:300],
+        "deps": deps or [],
+        "confidence": round(float(confidence), 2),
+        "status": "pending" if needs_approval else "active",
+        "needs_approval": bool(needs_approval),
+        "consumed_by": [],
+    }
+    with _task_path(task_id).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return item
+
+
+def _load(task_id: str) -> List[Dict[str, Any]]:
+    p = _task_path(task_id)
+    if not p.is_file():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:                                 # noqa: BLE001
+            continue
+    return out
+
+
+def _save(task_id: str, items: List[Dict[str, Any]]) -> None:
+    p = _task_path(task_id)
+    p.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in items),
+                 encoding="utf-8")
+
+
+def board(task_id: str, kind: Optional[str] = None,
+          for_role: str = "", include_pending: bool = False) -> List[Dict[str, Any]]:
+    """读板子。默认只看 active（approved 的 consult 才算 active）。"""
+    items = _load(task_id)
+    by_id = {x["id"]: x for x in items}
+    out = []
+    for it in items:
+        if kind and it["kind"] != kind:
+            continue
+        if not include_pending and it["status"] != "active":
+            continue
+        if for_role and it["to"] and it["to"] != for_role:
+            continue                      # 定向信息素只给指定角色看
+        # ★ 蒸发：上游被撤销/失效 ⇒ 这条也失效（真信息素会挥发）
+        if any(by_id.get(d, {}).get("status") != "active" for d in it["deps"]):
+            continue
+        out.append(it)
+    return out
+
+
+def check_contract(task_id: str, role: str) -> Dict[str, Any]:
+    """开工前自检：我需要的都齐了吗？缺什么？"""
+    c = CONTRACTS.get(role)
+    if not c:
+        return {"ok": False, "error": "未知角色：%s" % role, "missing": []}
+    have = {it["kind"] for it in board(task_id)}
+    missing = [k for k in c["needs"] if k not in have]
+    return {"ok": not missing, "role": role, "missing": missing,
+            "have": sorted(have),
+            "note": "" if not missing else
+                    "缺 %s —— 上游还没交接完，不许开工（这是闸门，不是建议）"
+                    % "、".join(missing)}
+
+
+def check_delivery(task_id: str, role: str) -> Dict[str, Any]:
+    """干完自检：我该留的都留了吗？"""
+    c = CONTRACTS.get(role)
+    if not c:
+        return {"ok": False, "error": "未知角色：%s" % role, "missing": []}
+    mine = {it["kind"] for it in board(task_id) if it["from"] == role}
+    missing = [k for k in c["leaves"] if k not in mine]
+    return {"ok": not missing, "role": role, "missing": missing,
+            "note": "" if not missing else
+                    "还差 %s 没交接 —— 下游会卡住" % "、".join(missing)}
+
+
+def digest(task_id: str, for_role: str, limit: int = 8) -> str:
+    """把板子上"该这个角色读的"拼成一段 prompt。
+
+    ★ 这是信息素真正起作用的地方：**下游拿到的只有它需要的**，
+      不需要读上游的思考过程，也不需要读别人的报告。
+    """
+    c = CONTRACTS.get(for_role, {})
+    items = board(task_id, for_role=for_role)
+    if not items:
+        return ""
+    lines = ["【信息素板 · 你（%s）需要读的】" % for_role,
+             "（这不是聊天记录。每条都是结构化交接，读完就动手，不必回复。）", ""]
+    for it in items[-limit:]:
+        lines.append("· [%s] %s ← %s（可信度 %s）"
+                     % (it["kind"], it["summary"] or it["id"], it["from"], it["confidence"]))
+        if it["kind"] in (c.get("needs") or []):
+            lines.append("  " + json.dumps(it["payload"], ensure_ascii=False)[:600])
+        if it["confidence"] < 0.7:
+            lines.append("  ⚠ 可信度低：你必须自己复核，不许直接采信")
+    # 待批准的咨询请求：只提示"有请求"，不给内容（没批准就不许看）
+    pend = [x for x in _load(task_id)
+            if x["kind"] == "consult" and x["to"] == for_role and x["status"] == "pending"]
+    if pend:
+        lines += ["", "【有人申请跟你对话，等你点头】"]
+        for x in pend:
+            lines.append("· %s 问：%s（待用户批准，批准后你才看得到全文）"
+                         % (x["from"], x["summary"][:80]))
+    lines += ["", "【你干完必须留下】%s" % "、".join(c.get("leaves") or []),
+              "（留不下这些，下游会卡住 —— 这算没干完）"]
+    return "\n".join(lines)
+
+
+def consult(task_id: str, from_role: str, to_role: str, question: str,
+            why: str = "") -> Dict[str, Any]:
+    """申请跟另一个角色对话。**不会自动唤醒对方** —— 要用户批准。"""
+    if to_role not in ROLES:
+        raise ValueError("未知目标角色：%s" % to_role)
+    return leave(task_id, from_role, "consult",
+                 {"question": question[:600], "why": why[:300]},
+                 summary=question[:120], needs_approval=True, to_role=to_role)
+
+
+def approve(task_id: str, pid: str, ok: bool = True) -> Dict[str, Any]:
+    """用户批准/驳回一条待批信息素。"""
+    items = _load(task_id)
+    for it in items:
+        if it["id"] == pid and it["needs_approval"]:
+            it["status"] = "active" if ok else "revoked"
+            it["approved_ts"] = round(time.time(), 2)
+            _save(task_id, items)
+            return {"ok": True, "id": pid, "status": it["status"]}
+    return {"ok": False, "error": "没找到待批的 %s" % pid}
+
+
+def reply(task_id: str, from_role: str, to_pid: str, answer: str) -> Dict[str, Any]:
+    """回答一条已批准的 consult。"""
+    src = next((x for x in _load(task_id) if x["id"] == to_pid), None)
+    if not src:
+        return {"ok": False, "error": "没找到 %s" % to_pid}
+    if src["status"] != "active":
+        return {"ok": False, "error": "%s 还没被批准（status=%s）" % (to_pid, src["status"])}
+    return leave(task_id, from_role, "consult_reply",
+                 {"answer": answer[:800], "to_consult": to_pid},
+                 summary=answer[:120], deps=[to_pid])
+
+
+def revoke(task_id: str, pid: str, why: str = "") -> Dict[str, Any]:
+    """撤销一条信息素 —— 依赖它的下游会跟着失效（这是蒸发机制）。"""
+    items = _load(task_id)
+    for it in items:
+        if it["id"] == pid:
+            it["status"] = "revoked"
+            it["revoked_why"] = why[:200]
+            _save(task_id, items)
+            affected = [x["id"] for x in items if pid in x.get("deps", [])]
+            return {"ok": True, "id": pid, "evaporated": affected}
+    return {"ok": False, "error": "没找到 %s" % pid}
+
+
+def stats(task_id: str) -> Dict[str, Any]:
+    items = _load(task_id)
+    by_kind: Dict[str, int] = {}
+    by_role: Dict[str, int] = {}
+    for it in items:
+        by_kind[it["kind"]] = by_kind.get(it["kind"], 0) + 1
+        by_role[it["from"]] = by_role.get(it["from"], 0) + 1
+    return {"task_id": task_id, "total": len(items),
+            "active": len(board(task_id)),
+            "pending_approval": sum(1 for x in items if x["status"] == "pending"),
+            "by_kind": by_kind, "by_role": by_role,
+            "contracts": {r: check_contract(task_id, r) for r in ROLES},
+            "delivery": {r: check_delivery(task_id, r) for r in ROLES}}
+
+
+def tasks() -> List[str]:
+    """列出所有任务板（新到旧）。"""
+    if not ROOT.is_dir():
+        return []
+    return sorted((p.stem for p in ROOT.glob("*.jsonl")), reverse=True)
