@@ -1803,6 +1803,9 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     _reset_calls()
     t_all = time.time()
     stages: List[Dict] = []
+    # ★ 界面走的是 /api/ask（不是 /api/cycle），这里不建板子的话左栏任务列表永远是空的。
+    #   一次对话 = 一个任务板；带了 task_id 就续用（追问/返修都是同一个任务）。
+    task_id = task_id or pheromone.new_task(message)
     # 用户授权 AI 自己定（"你定吧/按你建议"）—— 此时不许再问，全部标 [我定]
     _authorized = bool(slots.get("_authorize"))
 
@@ -1999,7 +2002,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
         return {"kind": "ask", "questions": _pend_to_questions(pend),
                 "dynamic": True, "fallback": False,
                 "reason": "还有 %d 项没拍板 —— 先定完再出终稿，别让执行模型自己猜。" % len(pend),
-                "draft": md, "model": used, "usage": _u,
+                "draft": md, "model": used, "usage": _u, "task_id": task_id,
                 "cite": c.detail(), "stages": stages, "calls": list(CALLS),
                 "round": round_no,
                 "elapsed_ms": int((time.time() - t_all) * 1000)}

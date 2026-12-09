@@ -1537,7 +1537,7 @@ async function apiAsk(message, slots, model, round) {
   const r = await fetch("/api/ask", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(withConn({
-      message, slots: slots || {}, model: model || "",
+      message, slots: slots || {}, model: model || "", task: CUR_TASK,
       round: round || 1,
       thinking: !!(document.getElementById("think") || {}).checked
     }))
@@ -1664,7 +1664,16 @@ function traceHtml(d) {
     + `<ol class="timeline">${rows}</ol></div>`;
 }
 
+function noteTask(d) {
+  if (d && d.task_id) {
+    const changed = d.task_id !== CUR_TASK;
+    CUR_TASK = d.task_id;
+    if (changed) loadTasks();
+  }
+}
+
 function showDoc(d, bubble) {
+  noteTask(d);
   LAST_MD = d.md || "";
   try { localStorage.setItem(DOC_KEY, LAST_MD.slice(0, 20000)); } catch (e) {}
   pushHist("forge", `已生成 ${LAST_MD.split("\n").length} 行 · ${d.elapsed_ms}ms · `
@@ -1874,6 +1883,7 @@ async function generate(req) {
         pushHist("forge", "追问 " + d.questions.length + " 条：" + d.questions.map(q => q.q).join("；"));
         // ★ fallback 分支也返回 kind="ask"，所以告警必须放在这里 ——
         //   否则"兜底清单"会被当成"模型理解"给用户看（用户已点破过一次）
+        noteTask(d);
         const warn = d.fallback
           ? `<div class="warnbox"><b>⚠ 这不是模型生成的追问</b>：模型这次没给出可用结果，
              下面 ${d.questions.length} 条是内置兜底清单。<br>原因：${esc(d.llm_error || "未知")}
