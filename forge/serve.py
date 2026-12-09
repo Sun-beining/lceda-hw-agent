@@ -2115,9 +2115,8 @@ class Handler(BaseHTTPRequestHandler):
                             "stats": pheromone.stats(tid),
                             "digest": {r: pheromone.digest(tid, r) for r in pheromone.ROLES}})
             else:
-                tids = pheromone.tasks()
-                self._json({"tasks": tids[:20],
-                            "latest": pheromone.stats(tids[0]) if tids else None})
+                self._json({"tasks": pheromone.task_index(30),
+                            "latest": pheromone.stats(tids[0]) if (tids := pheromone.tasks()) else None})
         elif p == "/api/providers":
             # BYOK：给"我的 API Key"面板用
             out = []

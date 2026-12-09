@@ -663,6 +663,14 @@ ok("批准后才看得到", "consult" in [x["kind"] for x in ph.board(_t, for_ro
 _rp = ph.reply(_t, "guide", _c["id"], "按 datasheet 最差条件 250")
 ok("回复挂在上一条下面（deps 指向它）", _rp["deps"] == [_c["id"]])
 
+# ★ 左栏任务列表：要能一眼看出是哪个项目、什么状态
+_idx = ph.task_index()
+ok("任务列表带标题（取需求原话）",
+   len(_idx) == 1 and "LDO" in _idx[0]["title"], str(_idx)[:120])
+ok("任务列表带状态", _idx[0]["status"] in ("进行中", "已出稿", "通过", "待返修"),
+   _idx[0]["status"])
+ok("任务列表带痕迹条数", _idx[0]["n"] >= 3, _idx[0]["n"])
+
 print()
 print("=" * 66)
 print("  [18] 工具注册表：按角色授权 + 白名单")

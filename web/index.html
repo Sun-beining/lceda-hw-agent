@@ -19,11 +19,64 @@
     margin:0; background:var(--bg); color:var(--ink);
     font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
     -webkit-font-smoothing:antialiased;
+    display:flex; flex-direction:column; height:100vh; overflow:hidden;
+    padding:12px 14px 6px; box-sizing:border-box;
   }
-  .app{height:100%; display:flex; flex-direction:column; max-width:1320px; margin:0 auto; padding:18px 20px 16px;}
+  /* ══ 外壳：图标轨 + 任务列表 + 对话 + 产物（四栏） ══
+     ★ 2026-12-09 照市场主流 agent 的骨架重做（用户要求"先把框架和外壳做好"） */
+  .shell{flex:1; display:grid; min-height:0;
+         grid-template-columns:56px 232px minmax(380px,1fr) minmax(420px,1.1fr);
+         gap:0; background:var(--panel); border:1px solid var(--line);
+         border-radius:var(--r-lg); box-shadow:var(--sh); overflow:hidden}
+  /* 产物栏收起：只留图标轨+列表+对话 */
+  .shell.no-art{grid-template-columns:56px 232px 1fr 0}
+  .shell.no-art .art{display:none}
+  .shell.no-side{grid-template-columns:56px 0 minmax(380px,1fr) minmax(420px,1.1fr)}
+  .shell.no-side .side{display:none}
+  @media (max-width:1180px){
+    .shell{grid-template-columns:52px 200px 1fr}
+    .shell .art{display:none}
+  }
 
-  /* ── header ── */
-  header{display:flex; align-items:center; gap:12px; padding:2px 4px 14px;}
+  /* ① 图标轨 */
+  .rail{display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 0;
+        background:#f4f8f9;border-right:1px solid var(--line)}
+  .rail .mark{width:28px;height:28px;border-radius:8px;margin-bottom:8px}
+  .rail-sp{flex:1}
+  .ri{width:44px;border:0;background:transparent;border-radius:9px;cursor:pointer;
+      color:var(--ink-2);display:flex;flex-direction:column;align-items:center;gap:1px;
+      padding:5px 0 4px;position:relative}
+  .ri span{font-size:15px;line-height:1.15}
+  .ri i{font-style:normal;font-size:9.5px;color:var(--muted);letter-spacing:.2px}
+  .ri:hover{background:#e6eff1}
+  .ri.on{background:var(--accent-2);color:var(--accent-ink)}
+  .ri.on i{color:var(--accent-ink)}
+  .ri.on:before{content:"";position:absolute;left:-6px;top:8px;bottom:8px;width:3px;
+                border-radius:0 3px 3px 0;background:var(--accent)}
+
+  /* ② 任务列表 */
+  .side{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--line);background:#fbfdfd}
+  .side-h{display:flex;align-items:center;gap:6px;padding:11px 12px 8px}
+  .side-h b{font-size:12.5px;letter-spacing:.3px;color:var(--ink-2)}
+  .side-h .ghost{margin-left:auto;padding:1px 7px;font-size:14px;line-height:1.4}
+  .side-list{flex:1;overflow:auto;padding:0 6px 8px}
+  .tk{display:block;width:100%;text-align:left;border:0;background:transparent;cursor:pointer;
+      padding:7px 8px;border-radius:8px;font:inherit;color:var(--ink-2)}
+  .tk:hover{background:#eef6f6}
+  .tk.on{background:var(--accent-2);color:var(--accent-ink)}
+  .tk .t{font-size:12.5px;font-weight:600;display:block;white-space:nowrap;overflow:hidden;
+         text-overflow:ellipsis}
+  .tk .m{font-size:11px;color:var(--muted);display:flex;gap:6px;margin-top:2px}
+  .tk .m .st{color:var(--accent-ink)}
+  .tk .m .st.warn{color:var(--warn)}
+  .side-f{padding:8px 10px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:5px}
+  .side-f .pill{font-size:11px;padding:2px 7px}
+
+  /* ③ 对话 / ④ 产物 */
+  main.chat{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid var(--line)}
+  .art{display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff}
+
+  /* ── 通用小件 ── */
   .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(140deg,#12b3a3,#0a7f75);
         display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px;letter-spacing:.5px}
   .brand{font-weight:650; letter-spacing:.2px}
@@ -31,18 +84,12 @@
   .pill{ font-size:12px; color:var(--accent-ink); background:var(--accent-2);
         border:1px solid #cdeee8; padding:4px 10px; border-radius:999px; display:flex; align-items:center; gap:6px}
   .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
-  .pick{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-2);margin-left:auto}
+  .pick{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-2)}
   .pick label{color:var(--muted)}
   .pick select{border:1px solid var(--line-strong);background:#fff;color:var(--ink);
                border-radius:8px;padding:4px 8px;font:inherit;font-size:12.5px;cursor:pointer}
   .pick select:focus{outline:none;border-color:var(--accent)}
-
-  /* ── layout ── */
-  main{flex:1; display:grid; grid-template-columns:minmax(360px,1fr) minmax(420px,1.15fr); gap:16px; min-height:0}
-  @media (max-width:980px){ main{grid-template-columns:1fr; grid-template-rows:1fr 1fr} }
-
-  .card{background:var(--panel); border:1px solid var(--line); border-radius:var(--r-lg);
-        box-shadow:var(--sh); display:flex; flex-direction:column; min-height:0; overflow:hidden}
+  .grow{flex:1}
 
   /* ── chat ── */
   .chat-head{display:flex;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid var(--line)}
@@ -77,7 +124,9 @@
     min-height:52px;max-height:180px;outline:none;color:var(--ink)}
   .composer textarea:focus{border-color:var(--accent)}
   /* ★ 工具栏：照 WorkBuddy 那排 —— 左边"跟谁说话/挂什么"，右边"模型/发送" */
-  .cbar{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .cbar{display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:nowrap;min-width:0}
+  .cbar>*{flex:0 0 auto}
+  .cbar .grow{flex:1 1 auto;min-width:4px}
   .cbar .grow{flex:1}
   .icobtn{width:28px;height:28px;border:1px solid var(--line-strong);background:#fff;
     border-radius:8px;cursor:pointer;display:grid;place-items:center;font-size:14px;
@@ -85,8 +134,12 @@
   .icobtn:hover{border-color:var(--accent);color:var(--accent-ink)}
   .icobtn.on{background:var(--accent-2);border-color:var(--accent);color:var(--accent-ink)}
   .rolesel{border:1px solid var(--line-strong);border-radius:8px;padding:4px 8px;
-    font-size:12.5px;background:#fff;color:var(--ink);cursor:pointer;max-width:190px}
+    font-size:12.5px;background:#fff;color:var(--ink);cursor:pointer;max-width:112px}
   .rolesel:focus{outline:none;border-color:var(--accent)}
+  /* 模型下拉：限制宽度，别把整行挤到第二排 */
+  #model{max-width:172px;border:1px solid var(--line-strong);border-radius:8px;
+    padding:5px 8px;font:inherit;font-size:12.5px;background:#fff;color:var(--ink);cursor:pointer}
+  #model:focus{outline:none;border-color:var(--accent)}
   .attachlist{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
   .attag{display:inline-flex;align-items:center;gap:5px;background:#eef7f5;border:1px solid #cfeae5;
     color:var(--accent-ink);border-radius:6px;padding:2px 7px;font-size:11.5px}
@@ -94,6 +147,8 @@
   .attag span{cursor:pointer;color:var(--muted)}
   /* 侧栏面板（工具/定时/信息素） */
   .panel{margin:10px 0;border:1px solid #e3efef;border-radius:10px;background:#fbfefd;padding:10px 12px}
+  /* 面板挂在输入区里，太高会把输入框顶出屏幕 —— 限高可滚 */
+  #panelBox{max-height:44vh;overflow:auto}
   .panel h4{margin:0 0 8px;font-size:13px;color:var(--ink);display:flex;align-items:center;gap:8px}
   .panel h4 .x{margin-left:auto;cursor:pointer;color:var(--muted);font-weight:400;font-size:15px}
   .panel .row{display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed #e6f0ef;
@@ -249,36 +304,55 @@
 </style>
 </head>
 <body>
-<div class="app">
-  <header>
-    <div class="mark">铸</div>
-    <div class="brand">铸板 Forge<small>原理图设计助手 · 输出设计指导文件</small></div>
-    <div class="pick" id="pick" style="display:none">
-      <label>模型</label>
-      <select id="modelOld" style="display:none"></select>
-    </div>
-    <div class="pick" id="prefbox" style="display:none">
-      <label>风格</label>
-      <select id="pref">
-        <option value="自动">自动</option>
-        <option value="简洁">简洁</option>
-        <option value="详细">详细</option>
-        <option value="表格为主">表格为主</option>
-      </select>
-    </div>
-    <label class="chk" title="打开后模型会先推理再作答，能看到思考过程，但慢 2~3 倍">
-      <input type="checkbox" id="think" checked> 深度思考
-    </label>
-    <div class="pill" id="watch" title="优化模型的常驻监控：每 5 分钟巡检一次">监控 …</div>
-    <div class="pill" id="mem" title="四个角色各自的记忆条数">记忆 …</div>
-    <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
-  </header>
+<div class="shell" id="shell">
 
-  <main>
-    <!-- 左：对话 -->
-    <section class="card">
-      <div class="chat-head"><b>对话</b><span>说清需求，我出设计指导文件</span>
-        <button class="ghost" id="clear" style="margin-left:auto;padding:3px 8px;font-size:11.5px">清空</button></div>
+  <!-- ① 图标轨（左侧最窄一列，全局导航） -->
+  <nav class="rail">
+    <div class="mark" title="铸板 Forge">铸</div>
+    <button class="ri on" data-go="chat" title="对话"><span>💬</span><i>对话</i></button>
+    <button class="ri" data-go="tasks" title="任务板（四模型交接痕迹）"><span>🐜</span><i>任务</i></button>
+    <button class="ri" data-go="tools" title="工具 / Skill / MCP"><span>⚙</span><i>工具</i></button>
+    <button class="ri" data-go="sched" title="定时任务"><span>⏱</span><i>定时</i></button>
+    <button class="ri" data-go="keys" title="我的 API Key"><span>🔑</span><i>Key</i></button>
+    <div class="rail-sp"></div>
+    <button class="ri" id="btnCollapse" title="收起/展开右侧产物"><span>▤</span><i>产物</i></button>
+  </nav>
+
+  <!-- ② 任务列表（每次对话就是一个任务板） -->
+  <aside class="side">
+    <div class="side-h">
+      <b>任务</b>
+      <button class="ghost" id="btnNew" title="新建任务">＋</button>
+    </div>
+    <div class="side-list" id="taskList">
+      <div class="hint" style="padding:8px 10px">加载中…</div>
+    </div>
+    <div class="side-f">
+      <div class="pill" id="watch" title="优化模型的常驻监控：每 5 分钟巡检一次">监控 …</div>
+      <div class="pill" id="mem" title="四个角色各自的记忆条数">记忆 …</div>
+      <div class="pill" id="mode"><span class="dot"></span>检测环境…</div>
+    </div>
+  </aside>
+
+  <!-- ③ 对话 -->
+  <main class="chat">
+    <div class="chat-head">
+      <b>对话</b><span>说清需求，我出设计指导文件</span>
+      <div class="grow"></div>
+      <div class="pick" id="prefbox" style="display:none">
+        <label>风格</label>
+        <select id="pref">
+          <option value="自动">自动</option>
+          <option value="简洁">简洁</option>
+          <option value="详细">详细</option>
+          <option value="表格为主">表格为主</option>
+        </select>
+      </div>
+      <label class="chk" title="打开后模型会先推理再作答，能看到思考过程，但慢 2~3 倍">
+        <input type="checkbox" id="think" checked> 深度思考
+      </label>
+      <button class="ghost" id="clear" title="清空当前对话">清空</button>
+    </div>
       <div class="msgs" id="msgs">
         <div class="msg">
           <div class="who">铸</div>
@@ -312,10 +386,10 @@
         <input type="file" id="filePick" multiple style="display:none">
         <div id="panelBox"></div>
       </div>
-    </section>
+  </main>
 
-    <!-- 右：文档 -->
-    <section class="card">
+  <!-- ④ 产物 / 预览（可折叠） -->
+  <aside class="art" id="artPanel">
       <div class="doc-head">
         <div class="tabs">
           <button class="tab on" data-tab="all">全文</button>
@@ -336,14 +410,13 @@
           </div>
         </div>
       </div>
-    </section>
-  </main>
+  </aside>
+</div>
 
   <footer>
     <span>判据：每条建议都对应一个可检查项（见「检查表」）</span>
     <span>不确定的地方会明说，不编数字</span>
   </footer>
-</div>
 
 <script>
 /* ══════════════════════════════════════════════════════════════
@@ -833,6 +906,67 @@ document.getElementById("clear").onclick = () => {
     `<div class="empty"><div><h3>已清空</h3><p>重新描述需求即可</p></div></div>`;
   LAST_MD = "";
 };
+
+/* ══ 外壳：任务列表 / 图标轨 / 折叠 ══ */
+async function loadTasks() {
+  const box = document.getElementById("taskList");
+  if (!box) return;
+  try {
+    const d = await (await fetch("/api/pheromone")).json();
+    const ts = d.tasks || [];
+    if (!ts.length) {
+      box.innerHTML = `<div class="hint" style="padding:8px 10px">还没有任务 —— 说一句需求就开始。</div>`;
+      return;
+    }
+    box.innerHTML = ts.map(t => `
+      <button class="tk${t.id === CUR_TASK ? " on" : ""}" data-tk="${esc(t.id)}"
+              title="${esc(t.title)}">
+        <span class="t">${esc(t.title || t.id)}</span>
+        <span class="m"><span>${t.n} 条痕迹</span>
+          <span class="st${t.status === "待返修" ? " warn" : ""}">${esc(t.status)}</span>
+          ${t.pending ? `<span class="st warn">${t.pending} 待批</span>` : ""}</span>
+      </button>`).join("");
+    box.querySelectorAll("[data-tk]").forEach(b => b.onclick = () => {
+      CUR_TASK = b.dataset.tk;
+      loadTasks();
+      renderPanel("ph");
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="hint" style="padding:8px 10px">后端未连上</div>`;
+  }
+}
+
+(function wireShell() {
+  const shell = document.getElementById("shell");
+  const col = document.getElementById("btnCollapse");
+  if (col) col.onclick = () => {
+    shell.classList.toggle("no-art");
+    col.classList.toggle("on");
+  };
+  const MAP = { tasks: "ph", tools: "tools", sched: "sched", keys: "keys" };
+  document.querySelectorAll(".rail .ri[data-go]").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll(".rail .ri[data-go]").forEach(x => x.classList.remove("on"));
+      b.classList.add("on");
+      renderPanel(MAP[b.dataset.go] || "");
+    };
+  });
+  const nb = document.getElementById("btnNew");
+  if (nb) nb.onclick = () => {
+    HIST = [];
+    try { localStorage.removeItem(HIST_KEY); localStorage.removeItem(DOC_KEY); } catch (e) {}
+    msgs.innerHTML = "";
+    document.getElementById("doc").innerHTML =
+      `<div class="empty"><div><h3>新任务</h3><p>说需求，我先问清楚再出稿</p></div></div>`;
+    LAST_MD = ""; CUR_TASK = "";
+    loadTasks();
+    const inp = document.getElementById("input");
+    if (inp) { inp.value = ""; inp.focus(); }
+  };
+  loadTasks();
+  setInterval(loadTasks, 30000);
+})();
+
 const input = document.getElementById("input");
 const send = document.getElementById("send");
 
@@ -939,7 +1073,7 @@ const SERVED = location.protocol.indexOf("http") === 0;
     const sel = document.getElementById("role");
     if (!sel) return;
     sel.innerHTML = (d.roles || []).map(r =>
-      `<option value="${r.id}">${r.label} · ${r.model || "-"}</option>`).join("");
+      `<option value="${r.id}" title="${esc(r.desc || "")}｜模型 ${esc(r.model || "-")}">${r.label}</option>`).join("");
     sel.value = d.default || "guide";
     ROLE_INFO = {};
     (d.roles || []).forEach(r => { ROLE_INFO[r.id] = r; });
@@ -959,8 +1093,11 @@ const SERVED = location.protocol.indexOf("http") === 0;
     };
   }).catch(() => {});
   fetch("/api/health").then(r => r.json()).then(h => {
-    el.innerHTML = '<span class="dot"></span>已连后端 · 知识库 ' + h.kb + ' 条 · 计算器 ' + h.calc + ' 支'
-      + (h.llm_key ? ' · 模型在线' : ' · 无模型 key（将降级）');
+    // ★ 侧栏只有 232px，长句会撑成三行 —— 只留最要紧的两个数，细节放 title
+    el.innerHTML = '<span class="dot"></span>' + (h.llm_key ? '在线' : '无 key')
+      + ' · ' + h.kb + ' 知识 · ' + h.calc + ' 计算器';
+    el.title = '知识库 ' + h.kb + ' 条 · 计算器 ' + h.calc + ' 支 · '
+      + (h.llm_key ? '模型 key 已就绪' : '没有模型 key，会降级成规则拼装');
   }).catch(() => { el.innerHTML = '<span class="dot"></span>后端不可用'; });
 })();
 let LAST_MD = "";

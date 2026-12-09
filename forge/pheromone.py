@@ -318,3 +318,36 @@ def tasks() -> List[str]:
     if not ROOT.is_dir():
         return []
     return sorted((p.stem for p in ROOT.glob("*.jsonl")), reverse=True)
+
+
+def task_index(limit: int = 30) -> List[Dict[str, Any]]:
+    """任务列表（左栏用）：每个板子的标题、条数、状态、最后活动时间。
+
+    标题取 requirement 那条的原话前 40 字 —— 用户扫一眼就知道是哪个项目。
+    """
+    out = []
+    for tid in tasks()[:limit]:
+        items = _load(tid)
+        if not items:
+            continue
+        req = next((x for x in items if x["kind"] == "requirement"), None)
+        title = ""
+        if req:
+            title = str((req.get("payload") or {}).get("raw") or req.get("summary") or "")
+        if not title:
+            title = next((x.get("summary") or "" for x in items if x.get("summary")), tid)
+        kinds = {x["kind"] for x in items}
+        pend = sum(1 for x in items if x["status"] == "pending")
+        # 状态：有 verdict 且 pass ⇒ 通过；有 verdict 非 pass ⇒ 待返修；否则进行中
+        verdict = next((x for x in reversed(items) if x["kind"] == "verdict"), None)
+        if verdict:
+            st = "通过" if (verdict.get("payload") or {}).get("verdict") == "pass" else "待返修"
+        elif "spec" in kinds:
+            st = "已出稿"
+        else:
+            st = "进行中"
+        out.append({"id": tid, "title": title[:60], "n": len(items),
+                    "status": st, "pending": pend,
+                    "ts": items[-1].get("ts") or 0,
+                    "roles": sorted({x["from"] for x in items})})
+    return out
