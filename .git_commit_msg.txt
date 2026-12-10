@@ -1,44 +1,30 @@
-feat: 干活中途弹卡片要你拍板 + 权限 popover（照 WorkBuddy 那两张图）
+feat: 客户端错误上报 + 日志必须说清「为什么没过」
 
-用户给的两张图：
-① agent 干活时弹卡片让用户回答/操作，用户处理完把内容输回去，agent 继续
-② 权限入口是 popover："当前权限为允许完全访问，请注意数据安全…" + 红色 toggle
+用户问：「你能读控制台我操作了什么吗？」
 
-## ① 中途拍板（human-in-the-loop）
-**协议**：模型在正文里写 `〔问用户：问题｜选项1｜选项2〕`
-→ 后端 `_leave_user_asks()` 解析成 `ask_user` 待答条目
-→ 前端轮询到就弹卡片（问题 + 选项按钮 + 自由输入框）
-→ 用户提交 → `/api/pheromone/answer` 写一条 `user_input`（deps 指回原问题）
-→ **自动继续**：前端带 `skip_route` 重跑，模型读到 user_input 接着干，不用用户重说需求
+## 诚实回答 + 补上缺口
+**我读不到你的浏览器控制台**（没有调试通道，看不到点击和 console 输出）。
+能读的只有服务端痕迹：activity.jsonl / 任务板 / 监控指标 / 服务端 stdout。
 
-配套：
-- `pheromone.ask_user() / answer() / pending_of()`
-- digest 里提示"有 N 个问题在等用户回答（别再重复问）"
-- 切任务立刻 `pollPending()`，不用等 20 秒定时器
-- 刷新后记得上次打开的任务（`forge_last_task`），否则弹卡片永远等不到
+**所以让错误自己走过来**：
+- `POST /api/clientlog` → 落 `.forge_memory/client.log`
+- 前端挂钩 `window.onerror` / `unhandledrejection` / `console.error`
+  （console.error 也要兜，很多库只往控制台写、不 throw）
+- 限流 40 条/会话，防刷屏
+- `GET /api/clientlog` 读回最近 60 条
 
-实测：模型自己写了
-`〔问用户：散热方案选哪个｜SOT-89 大焊盘铺铜…｜DFN-8 + 散热焊盘…｜降额运行…〕`
-→ 卡片正确弹出，三个选项都在。
+## 顺手抓到并修掉的真 bug
+翻用户的操作记录时发现：18:29 和 18:40 三次 `ask` 的 `cite_ok` **全是 False**，
+但日志 headline 显示「引用 100%」—— **失败原因被藏了**。
 
-## ② 权限 popover（照图②）
-输入区一排加了 `⚠ 受限访问` / `✓ 允许完全访问` 按钮，点开是 popover：
-```
-当前权限为允许完全访问，
-请注意数据安全，建议执行可信任的任务。
-─────────────
-允许完全访问          [● 红]
-  读写本地文件        [● 绿]
-  执行本地命令        [● 绿]
-```
-- 总开关联动两个子开关；子开关单独调
-- 状态存 `/api/perms`（`.forge_memory/permissions.json`）
-- 全开时按钮变绿 `✓`，否则黄色 `⚠ 受限访问`
+根因：`cite.ok = (not unknown) and (not unexecuted) and ratio >= min_ratio`，
+用户那份文档里写了 `[CALC:thermal_via]`（**这支计算器不存在**，模型编的名字），
+于是 ok=False 而 ratio 仍是 1.0。headline 只报 ratio，等于撒谎。
 
-## 踩的坑
-- 又用了 `window.__skipRoute`（第三次）→ 改模块变量 `SKIP_ROUTE`
-- `wireShell` 是 IIFE，跑在 `let CUR_TASK` 声明之前 → TDZ 报错，改 `setTimeout(...,0)`
-- 卡片不弹：`switchTask` 里没触发轮询，只有 20s 定时器
+修：
+- `_ask_headline()` —— 失败必须写原因：
+  `出稿 6017 字 · 引用 100% · 计算器 7 次 · ⚠ 引用了不存在的来源 1 处（CALC:thermal_via）`
+- 全部通过时带 `✔`
+- 界面补一个徽章「N 处引用了不存在的来源」（之前只标 unexecuted，没标 unknown）
 
-测试 204 → 216 条（ask_user 12 条：进 pending / 带选项 / digest 提示 /
-写入 user_input / 答完清空 / 重复答 / 不存在的问题 / 正文解析 / 无标记不产生）
+测试 216 → 223 条（headline 3 条 + 客户端日志 4 条）

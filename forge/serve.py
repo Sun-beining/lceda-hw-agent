@@ -342,6 +342,33 @@ def _leave_user_asks(task_id: str, role: str, md: str) -> int:
     return n
 
 
+CLIENT_LOG = memory.ROOT / "client.log"
+
+
+def client_log_append(level: str, msg: str, stack: str = "", url: str = "") -> None:
+    """把前端控制台的错误落到服务端 —— 否则我看不到用户屏幕上发生了什么。"""
+    try:
+        CLIENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with CLIENT_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": round(time.time(), 1), "level": level[:12],
+                                "msg": str(msg)[:800], "stack": str(stack)[:1200],
+                                "url": str(url)[:300]}, ensure_ascii=False) + "\n")
+    except Exception:                                     # noqa: BLE001
+        pass
+
+
+def client_log_tail(n: int = 60) -> List[Dict[str, Any]]:
+    if not CLIENT_LOG.is_file():
+        return []
+    out = []
+    for line in CLIENT_LOG.read_text(encoding="utf-8").splitlines()[-n:]:
+        try:
+            out.append(json.loads(line))
+        except Exception:                                 # noqa: BLE001
+            continue
+    return out
+
+
 def log_for(task_id: str) -> Dict[str, Any]:
     """某个任务的**工作日志**：四个角色各一条概括 + 可展开的详情。
 
@@ -1779,6 +1806,25 @@ def _system_prompt() -> str:
     )
 
 
+def _ask_headline(md: str, c, calc_rows: List[Dict]) -> str:
+    """一句话概括这次出稿 —— **失败原因必须写出来**，不许只报"引用 100%"。
+
+    ★ 2026-12-10 实测踩到：文档里写了 `[CALC:thermal_via]`（这支计算器不存在），
+      闸门正确判 ok=False，但日志只显示"引用 100%"，用户完全看不出为什么没过。
+    """
+    base = "出稿 %d 字 · 引用 %d%% · 计算器 %d 次" % (
+        len(md), round((c.ratio or 0) * 100), len(calc_rows))
+    why = []
+    if getattr(c, "unknown", None):
+        why.append("引用了不存在的来源 %d 处（%s）"
+                   % (len(c.unknown), "、".join(c.unknown[:2])))
+    if getattr(c, "unexecuted", None):
+        why.append("%d 处挂了计算器名头但没执行" % len(c.unexecuted))
+    if (c.ratio or 0) < 0.85:
+        why.append("引用率未达标")
+    return base + (" · ⚠ " + "；".join(why) if why else " · ✔")
+
+
 def _leave_guide_traces(task_id: str, message: str, slots: Dict[str, str],
                         md: str) -> Dict[str, Any]:
     """指导模型干完，按契约留下 spec + decision。
@@ -2155,8 +2201,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     _record("ask", int((time.time() - t_all) * 1000), True,
             _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
             cite_ok=c.ok, model=used, task_id=task_id, role="guide",
-            headline="出稿 %d 字 · 引用 %d%% · 计算器 %d 次"
-                     % (len(md), round((c.ratio or 0) * 100), len(calc_rows)))
+            headline=_ask_headline(md, c, calc_rows))
     # ★ 模型主动要用户拍板 → 变成待答卡片（前端会弹出来）
     _n_ask = _leave_user_asks(task_id, "guide", md)
     if _n_ask:
@@ -2293,6 +2338,8 @@ class Handler(BaseHTTPRequestHandler):
                              "随请求发给本地服务，服务端**不落盘**；"
                              "关掉页面/清缓存就没了。",
             })
+        elif p == "/api/clientlog":
+            self._json({"log": client_log_tail(60)})
         elif p == "/api/perms":
             self._json(get_perms())
         elif p == "/api/log":
@@ -2319,7 +2366,9 @@ class Handler(BaseHTTPRequestHandler):
                    "/api/pheromone/answer",
                          "/api/pheromone/answer",
                          "/api/pheromone/reply", "/api/pheromone/revoke",
-                         "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
+                         "/api/clientlog",
+                         "/api/clientlog",
+                   "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
                          "/api/tasks/open", "/api/pickfolder", "/api/perms", "/api/pickfolder",
                          "/api/registry/upsert",
                          "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
@@ -2343,6 +2392,7 @@ class Handler(BaseHTTPRequestHandler):
                    "/api/pheromone/approve", "/api/pheromone/consult",
                    "/api/pheromone/answer",
                    "/api/pheromone/reply", "/api/pheromone/revoke",
+                   "/api/clientlog",
                    "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
                    "/api/tasks/open", "/api/pickfolder", "/api/perms",
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
@@ -2382,8 +2432,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(optimize(int(body.get("window") or 12), body.get("model") or "",
                                     task_id=body.get("task") or ""))
                 return
+            if route == "/api/clientlog":
+                client_log_append(body.get("level") or "error",
+                                  body.get("msg") or "",
+                                  body.get("stack") or "",
+                                  body.get("url") or "")
+                self._json({"ok": True})
+                return
             if route == "/api/pickfolder":
                 self._json(pick_folder(body.get("prompt") or "选择工作空间"))
+                return
+            if route == "/api/clientlog":
+                client_log_append(body.get("level") or "error",
+                                  body.get("msg") or "",
+                                  body.get("stack") or "",
+                                  body.get("url") or "")
+                self._json({"ok": True})
                 return
             if route == "/api/pickfolder":
                 self._json(pick_folder(body.get("prompt") or "选择工作空间"))

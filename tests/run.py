@@ -814,6 +814,38 @@ ok("问题与选项拆对了",
    str(_pd[0]["payload"])[:120])
 ok("没有标记时不产生卡片", sv._leave_user_asks(_t24, "guide", "普通正文") == 0)
 
+
+print()
+print("=" * 66)
+print("  [25] 日志要说清「为什么没过」（不许只报引用 100%）")
+print("=" * 66)
+_md_u = "线宽 0.51 mm [CALC:trace_width_ipc2221]\n散热用 [CALC:no_such_calc] 算\n"
+_c_u = sv.cite.check(_md_u, min_ratio=0.85, executed={"trace_width_ipc2221"})
+_h = sv._ask_headline(_md_u, _c_u, [{"calc": "trace_width_ipc2221"}])
+ok("引用率满分但 ok=False 时，headline 必须写原因",
+   "100%" in _h and "不存在" in _h, _h[:90])
+ok("headline 里有 ⚠ 标记", "⚠" in _h, _h[:60])
+
+_c_ok = sv.cite.check("线宽 0.51 mm [CALC:trace_width_ipc2221]\n", min_ratio=0.85,
+                      executed={"trace_width_ipc2221"})
+_h2 = sv._ask_headline("线宽 0.51 mm", _c_ok, [{"calc": "trace_width_ipc2221"}])
+ok("全部通过时 headline 带 ✔", "✔" in _h2 and "⚠" not in _h2, _h2[:80])
+
+print()
+print("=" * 66)
+print("  [26] 客户端错误上报（让我能看到用户的控制台）")
+print("=" * 66)
+import tempfile as _tf3, pathlib as _pl3
+sv.CLIENT_LOG = _pl3.Path(_tf3.mkdtemp()) / "client.log"
+sv.client_log_append("error", "Uncaught TypeError: x is not a function",
+                     "at foo (index.html:1:1)", "http://127.0.0.1:8810/")
+sv.client_log_append("promise", "NetworkError", "", "")
+_tail = sv.client_log_tail(10)
+ok("错误落盘", len(_tail) == 2, len(_tail))
+ok("落盘内容含原始消息", "is not a function" in _tail[0]["msg"], _tail[0]["msg"][:50])
+ok("带 stack 与 url", "index.html" in _tail[0]["stack"] and "8810" in _tail[0]["url"])
+ok("空日志不炸", (sv.CLIENT_LOG.unlink() or True) and sv.client_log_tail() == [])
+
 print()
 print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))

@@ -1725,6 +1725,45 @@ async function renderTools(box) {
 }
 
 /* 任务板：这是"切换另一个界面"，不是弹窗 */
+/* ══ 控制台错误上报：让服务端能看到用户屏幕上的报错 ══
+   ★ 用户 2026-12-10 问「你能读控制台我操作了什么吗」——
+     我看不到你的浏览器，所以让错误自己走过来。 */
+(function reportErrors() {
+  // 没有 window（单测环境）就跳过 —— 这是唯一允许碰 window 的地方，且做了守卫
+  if (typeof window === "undefined" || !window.fetch) return;
+  let sent = 0;
+  const post = (level, msg, stack) => {
+    if (sent > 40) return;           // 防刷屏
+    sent++;
+    try {
+      fetch("/api/clientlog", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ level, msg: String(msg).slice(0, 600),
+                               stack: String(stack || "").slice(0, 1000),
+                               url: location.href })
+      }).catch(() => {});
+    } catch (e) {}
+  };
+  window.onerror = function (msg, src, line, col, err) {
+    post("error", msg + " @ " + (src || "").split("/").pop() + ":" + line + ":" + col,
+         err && err.stack);
+    return false;
+  };
+  window.addEventListener("unhandledrejection", function (e) {
+    const r = e.reason || {};
+    post("promise", r.message || String(r), r.stack);
+  });
+  // 兜住 console.error（很多库只往控制台写，不 throw）
+  const ce = console.error.bind(console);
+  console.error = function () {
+    try {
+      post("console", Array.from(arguments).map(x =>
+        typeof x === "string" ? x : (x && x.message) || String(x)).join(" "));
+    } catch (e) {}
+    ce.apply(console, arguments);
+  };
+})();
+
 /* ══ 本地操作权限：底部一个按钮 + popover（照 WorkBuddy 那个样式） ══ */
 let PERMS = { local_fs: false, shell: false };
 function paintPerms() {
@@ -2214,6 +2253,9 @@ function stagesHtml(d) {
     : (nMental ? `<span class="no">未调用计算器</span>` : "");
   const mentalBadge = (nMental && !c.calc_ok)
     ? `<span class="no">${nMental} 行算式未走计算器</span>` : "";
+  const nUnknown = (c.unknown || []).length;
+  const unknownBadge = nUnknown
+    ? `<span class="no">${nUnknown} 处引用了不存在的来源</span>` : "";
   const nUnexec = (c.unexecuted || []).length;
   const unexecBadge = nUnexec
     ? `<span class="no">${nUnexec} 处挂了计算器名头但未执行</span>` : "";
@@ -2243,7 +2285,7 @@ function stagesHtml(d) {
           `<li><code>${esc(x.calc)}</code> 模型写 <b style="color:var(--warn)">${esc(x.模型写的)}</b>
             → 计算器算 <b>${esc(x.计算器算的)}</b></li>`).join("")}</ul></details>` : "";
   return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${thinkNote}`
-    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${mismBadge} ${badBadge} ${dyn}</div>
+    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${unknownBadge} ${mismBadge} ${badBadge} ${dyn}</div>
           <details class="think" ${nThink ? "open" : ""}><summary>执行过程（${(d.stages || []).length} 步${nThink ? "，含推理" : ""}）</summary><ul class="stages">${st}</ul></details>`
     + calcBox;
 }
