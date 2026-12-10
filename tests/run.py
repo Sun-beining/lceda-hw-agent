@@ -1398,6 +1398,97 @@ except ValueError:
 
 print()
 print("=" * 66)
+print("  [32] 会话日志：workspace 隔离 + 聊天记录重建")
+print("=" * 66)
+from forge import session as SS              # noqa: E402
+import tempfile as _tf6
+
+_root6 = _pl4.Path(_tf6.mkdtemp())
+SS.INDEX = _root6 / "index.json"
+SS.WS_ROOT = _root6 / "workspaces"
+_bs = chr(92)
+_p1 = "E:/Proj/Board"
+_p2 = "E:" + _bs + "Proj" + _bs + "Board" + _bs
+ok("workspace ID 按目录稳定（不同写法同一 ID）",
+   SS.workspace_id(_p1) == SS.workspace_id(_p2),
+   (SS.workspace_id(_p1), SS.workspace_id(_p2)))
+_w1 = SS.ensure_workspace(_p1, "Board A")
+_w2 = SS.ensure_workspace("E:/Proj/Other", "Board B")
+ok("不同目录 → 不同 workspace", _w1["id"] != _w2["id"])
+
+# 四本记忆按 workspace 隔离
+memory.set_workspace(_w1["id"])
+memory.append("guide", "decision", "A 的决定", "2层板")
+memory.set_workspace(_w2["id"])
+memory.append("guide", "decision", "B 的决定", "4层板")
+memory.set_workspace(_w1["id"])
+_t1 = memory.context("guide", "决定")
+memory.set_workspace(_w2["id"])
+_t2 = memory.context("guide", "决定")
+ok("四本记忆按 workspace 隔离（A 看不到 B）",
+   "2层板" in _t1 and "4层板" not in _t1, _t1)
+ok("另一个 workspace 记忆不同（B 看不到 A）",
+   "4层板" in _t2 and "2层板" not in _t2, _t2)
+memory.set_workspace("")
+
+_s6 = SS.new_session(_p1, "Board", session_id="T-SESSION")
+_sid, _wid = _s6["session"], _s6["workspace"]
+SS.append_event(_sid, "user/message", {"content": "我要做LED屏"},
+                surface=True, wid=_wid)
+SS.append_event(_sid, "assistant/message", {"content": "问几层"},
+                role="guide", surface=True, wid=_wid)
+SS.append_event(_sid, "assistant/message", {"content": "我审过了"},
+                role="checker", surface=True, wid=_wid)
+SS.append_event(_sid, "model/step", {"action": "旁听", "thinking": "发现矛盾"},
+                role="optimizer", wid=_wid)
+_g6 = SS.rebuild_context(_sid, "guide", wid=_wid)
+_c6 = SS.rebuild_context(_sid, "checker", wid=_wid)
+ok("guide 视图只看自己的回答",
+   all(m.get("name", "") in ("", "guide")
+       for m in _g6 if m["role"] == "assistant"), _g6)
+ok("checker 视图看全部模型回答（旁听职责）",
+   len([m for m in _c6 if m["role"] == "assistant"]) == 2, _c6)
+ok("checker 额外拿到 model/step 痕迹",
+   any("旁听" in m["content"] for m in _c6), _c6)
+
+SS.append_event(_sid, "future/thing", {"x": 1}, wid=_wid)
+try:
+    SS.load_events_strict(_sid, wid=_wid)
+    ok("未知必需事件必须拒绝重建", False)
+except ValueError as e:
+    ok("未知必需事件必须拒绝重建（不静默丢弃）",
+       "RECONSTRUCT_REFUSED" in str(e), str(e))
+SS.append_event(_sid, "future/ignorable", {"x": 1}, ignorable=True, wid=_wid)
+try:
+    SS.load_events_strict(_sid, wid=_wid)
+    ok("标 ignorable 也不掩盖未知必需事件", False)
+except ValueError:
+    ok("标 ignorable 也不掩盖未知必需事件", True)
+
+_before6 = len(SS.load_events(_sid, wid=_wid))
+_comp6 = SS.write_compaction(_sid, "用户要 LED 屏，已问层数",
+                             model="m", wid=_wid)
+_after6 = len(SS.load_events(_sid, wid=_wid))
+ok("压缩写 4 条事件（start/summary/replace/end）",
+   _after6 - _before6 == 4, _after6 - _before6)
+ok("压缩记下被遮蔽 seq 与写摘要的模型",
+   _comp6.get("ok") and _comp6.get("shadowed", 0) >= 3, _comp6)
+_g26 = SS.rebuild_context(_sid, "guide", wid=_wid)
+ok("压缩后 guide 视图只剩摘要",
+   any("会话摘要" in m["content"] for m in _g26), _g26)
+ok("原始事件没有删（日志不可变）",
+   len(SS.load_events(_sid, wid=_wid)) == _after6)
+
+# 模型调用能拿到会话历史 messages[]
+sv.set_session(_sid, _wid, "guide")
+_msgs6 = sv.session_messages()
+ok("模型调用拿到带历史的 messages[]",
+   len(_msgs6) >= 2 and any(m["role"] == "user" for m in _msgs6),
+   [m["role"] for m in _msgs6])
+sv.set_session("", "", "")
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

@@ -2182,7 +2182,7 @@ function switchTask(id) {
   loadHist();
   msgs.innerHTML = "";
   if (WELCOME_HTML) msgs.insertAdjacentHTML("beforeend", WELCOME_HTML);
-  renderHist();
+  // ★ 聊天记录以服务端会话日志为准；本地 HIST 只作老任务/断网兜底
   // ★ 页签必须回到"全文"：否则上一条任务停在"日志"，切过来右栏还是日志，
   //   用户会以为"产物没更新"（实测反馈 B6）
   TAB = "all";
@@ -2196,13 +2196,17 @@ function switchTask(id) {
     document.getElementById("doc").innerHTML =
       `<div class="empty"><div><h3>还没有产物</h3><p>说需求，出稿后这里会有文档</p></div></div>`;
   }
-  // ★ 把没答完的追问卡恢复出来（否则切走再回来只剩纯文本，选不了了）
-  restoreAsk();
   closeModal();
   loadTasks();
   pollPending();          // ★ 切到这个任务就立刻看有没有等你拍板的事，别等 20 秒
   const inp = document.getElementById("input");
   if (inp) inp.focus();
+  (async () => {
+    const ok = await renderServerHistory();
+    if (!ok) renderHist();
+    // ★ 把没答完的追问卡恢复出来（否则切走再回来只剩纯文本，选不了了）
+    restoreAsk();
+  })();
 }
 
 /* ══ 追问卡持久化：切任务后还能继续选 ══ */
@@ -2410,6 +2414,89 @@ function workflowHtml(w) {
       <ul class="stages">${rows}</ul>
       ${nodes ? `<div style="margin-top:6px"><b>本轮节点（旁听 / 实审 / 闸门）：</b><ul class="stages">${nodes}</ul></div>` : ""}
     </details>`;
+}
+
+/* ══ 服务端会话历史：聊天记录的真相源 ══ */
+async function apiSessionHistory(task, role) {
+  const q = "?task=" + encodeURIComponent(task || "")
+    + "&role=" + encodeURIComponent(role || "guide");
+  const r = await fetch("/api/session/history" + q);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
+}
+
+const ROLE_LABEL = {
+  guide: "指导模型", executor: "执行模型",
+  checker: "检查模型", optimizer: "优化模型"
+};
+
+function addHistoryMsg(role, name, text) {
+  const el = document.createElement("div");
+  el.className = "msg" + (role === "user" ? " me" : "");
+  const who = role === "user" ? "你" : (ROLE_LABEL[name] || "铸");
+  el.innerHTML = `<div class="who">${esc(who)}</div><div class="bubble">${mdBlock(String(text || ""))}</div>`;
+  el.dataset.role = role; el.dataset.name = name || "";
+  msgs.appendChild(el);
+  return el;
+}
+
+async function renderServerHistory() {
+  if (!CUR_TASK) return false;
+  try {
+    const d = await apiSessionHistory(CUR_TASK, "guide");
+    if (!d.messages || !d.messages.length) return false;
+    msgs.innerHTML = "";
+    if (WELCOME_HTML) msgs.insertAdjacentHTML("beforeend", WELCOME_HTML);
+    const c = d.context || {};
+    const bar = document.createElement("div");
+    bar.className = "hint";
+    bar.style.cssText = "font-size:11.5px;color:var(--muted);padding:4px 6px;border-bottom:1px solid var(--border-tertiary)";
+    bar.innerHTML = `<b>服务端会话</b> · ${d.events || 0} 条事件 · ${c.messages || 0} 条可见消息`
+      + ` · 约 ${c.approx_tokens || 0} tokens（估算，非官方 tokenizer）`
+      + ` <button class="mini" id="btnCompact" style="margin-left:8px">压缩上下文</button>`;
+    msgs.appendChild(bar);
+    const cb = bar.querySelector("#btnCompact");
+    if (cb) cb.onclick = showCompact;
+    d.messages.forEach(m => {
+      if (m.role === "system") return;      // system 不入对话气泡，证据层可查 API
+      addHistoryMsg(m.role, m.name || "", m.content || "");
+    });
+    msgs.scrollTop = msgs.scrollHeight;
+    return true;
+  } catch (e) { return false; }
+}
+
+/* 压缩 = 写一条 replace 事件遮蔽旧 surface；原始日志不删（对齐 DSH） */
+function showCompact() {
+  const m = document.getElementById("confirm");
+  const b = document.getElementById("confirmBody");
+  if (!m || !b) return;
+  b.innerHTML = `
+    <p style="margin:0 0 8px">把更早的对话压成一段摘要。原始事件不删，只是不再占用模型上下文。</p>
+    <textarea id="compactText" style="width:100%;height:120px;box-sizing:border-box"
+      placeholder="要保留的关键信息：已确认参数、做过的取舍、还没解决的问题…"></textarea>
+    <div style="display:flex;gap:6px;margin-top:8px">
+      <button class="mini" id="compactOk">压缩</button>
+      <button class="ghost" id="compactCancel">取消</button>
+    </div>`;
+  document.querySelector(".modal-h b").textContent = "压缩会话上下文";
+  m.hidden = false;
+  b.querySelector("#compactCancel").onclick = () => { m.hidden = true; };
+  b.querySelector("#compactOk").onclick = async () => {
+    const text = b.querySelector("#compactText").value.trim();
+    if (!text) return;
+    try {
+      const r = await (await fetch("/api/session/compact", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: CUR_TASK, summary: text })
+      })).json();
+      m.hidden = true;
+      if (r.ok) {
+        flash("已压缩：" + (r.shadowed || 0) + " 条旧消息归档");
+        await renderServerHistory();
+      } else flash("压缩失败：" + (r.error || "未知"));
+    } catch (e) { flash("压缩失败：" + String(e.message || e)); }
+  };
 }
 
 function ticker(text) {

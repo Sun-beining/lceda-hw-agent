@@ -33,9 +33,9 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from . import kb, memory, pheromone, registry, toolsmith, workflow
+from . import kb, memory, pheromone, registry, session as session_store, toolsmith, workflow
 from .calc import basic as calc
 from .judge import cite, reuse
 from .judge.cite import CALC_CALL_RE
@@ -717,6 +717,36 @@ def cur_conn() -> Optional[Dict[str, Any]]:
     return getattr(_CONN, "conn", None)
 
 
+# ── 会话上下文：模型要看到**聊天记录**，不是临时拼的记忆串 ──────────
+_SESS = threading.local()
+
+
+def set_session(sid: str, wid: str, role: str = "") -> None:
+    """每次模型调用前设置：从哪个会话、哪个 workspace、以哪个角色看。"""
+    _SESS.sid = sid or ""
+    _SESS.wid = wid or ""
+    _SESS.role = role or ""
+    if wid:
+        memory.set_workspace(wid)      # 四本记忆跟着 workspace 切
+
+
+def cur_session() -> Dict[str, str]:
+    return {"sid": getattr(_SESS, "sid", ""),
+            "wid": getattr(_SESS, "wid", ""),
+            "role": getattr(_SESS, "role", "")}
+
+
+def session_messages() -> List[Dict[str, str]]:
+    """当前角色在**当前会话**里该看到的聊天记录（surface 投影）。"""
+    c = cur_session()
+    if not c["sid"]:
+        return []
+    try:
+        return session_store.rebuild_context(c["sid"], c["role"], wid=c["wid"])
+    except Exception:                                       # noqa: BLE001
+        return []
+
+
 def keytest(provider: str, key: str, base: str = "", model: str = "") -> Dict[str, Any]:
     """验一下这个 key 能不能用。**只发一个最小的请求**（1 token），不烧钱。
 
@@ -808,10 +838,18 @@ def _llm(system: str, user: str, timeout: int = 90, model: str = "",
         return "", "", "NO_KEY(%s)" % ((pv or {}).get("env")
                                        or (pv or {}).get("name") or "?")
     base = (pv or {}).get("base", "https://api.deepseek.com")
+    # ★ 有会话时：发**带历史的聊天记录**，不再是每次只剩 system + user 两条。
+    #   workflow 在收到用户消息时已写 user/message，所以这里做去重，避免同一句发两遍。
+    msgs = session_messages()
+    if msgs:
+        if not (msgs[-1].get("role") == "user" and msgs[-1].get("content") == user):
+            msgs = msgs + [{"role": "user", "content": user}]
+    else:
+        msgs = [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
     payload = {
         "model": model or "deepseek-flash",
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
+        "messages": msgs,
         "max_tokens": max_tokens,
         # ★ 官方文档：thinking 默认开启(effort=high)；交付物要的是答案不是 CoT，
         #   所以文档生成显式关闭；thinking 模式下 temperature 无效，故只在非思考时设。
@@ -1544,6 +1582,9 @@ QUESTION_AUDIT_SYSTEM = """你是「检查模型」，负责在**用户看到之
 def audit_questions(task_id: str, message: str, questions: List[Dict],
                     model: str = "", round_no: int = 1) -> Dict[str, Any]:
     """检查模型**真的读**追问内容并审查 —— 不是数量/重复的规则凑数。"""
+    _c = cur_session()
+    if _c["sid"]:
+        set_session(_c["sid"], _c["wid"], "checker")
     if not model:
         model = pick_role_models().get("checker", "")
     _reset_calls()
@@ -1622,6 +1663,9 @@ OBSERVE_SYSTEM = """你是「%s模型」，正在**旁听**这个 agent 里其�
 
 def observe(task_id: str, role: str, model: str = "", trigger: str = "") -> Dict[str, Any]:
     """检查/优化模型**时刻旁听**：每个关键节点都读全板痕迹 + 自己的记忆。"""
+    _c = cur_session()
+    if _c["sid"]:
+        set_session(_c["sid"], _c["wid"], role)
     if role not in ("checker", "optimizer"):
         return {"ok": False, "error": "只有 checker/optimizer 能旁听"}
     if not (task_id or ""):
@@ -1672,6 +1716,9 @@ PUBLISH_CHECK_SYSTEM = """你是「检查模型」。下面这段内容**马上�
 def publish_check(task_id: str, content_kind: str, content: str,
                   model: str = "") -> Dict[str, Any]:
     """所有"即将呈现给用户"的非文档内容（优化卡/闲聊等）也要过检查闸门。"""
+    _c = cur_session()
+    if _c["sid"]:
+        set_session(_c["sid"], _c["wid"], "checker")
     if not model:
         model = pick_role_models().get("checker", "")
     _reset_calls()
@@ -1706,19 +1753,91 @@ def publish_check(task_id: str, content_kind: str, content: str,
 
 
 # ═══════════════════════════════════════════════════════════════
+# 四模型 → 会话日志：每次模型输出都写 assistant/message（surface）
+#   + model/step（log-only，旁听用）。这样聊天记录可被重建。
+# ═══════════════════════════════════════════════════════════════
+def _content_of(kind: str, r: Dict) -> str:
+    if kind == "clarify":
+        qs = r.get("questions") or []
+        return "\n".join("%d. %s" % (i, q.get("q", ""))
+                         for i, q in enumerate(qs, 1))
+    if kind == "ask":
+        if r.get("kind") == "ask":
+            return "追问：" + "；".join((q.get("q") or "")[:80]
+                                      for q in (r.get("questions") or [])[:8])
+        return str(r.get("md") or "")[:4000]
+    if kind == "audit":
+        p = r.get("report") or {}
+        return "审查 %s：%s" % (p.get("verdict", "?"), p.get("summary", ""))
+    if kind == "optimize":
+        p = r.get("report") or {}
+        return "优化建议 %d 条：%s" % (len(p.get("suggestions") or []),
+                                    p.get("summary", ""))
+    return str(r)[:500]
+
+
+def _record_model(role: str, kind: str, r: Dict) -> None:
+    c = cur_session()
+    if not c["sid"]:
+        return
+    txt = _content_of(kind, r)
+    if txt:
+        session_store.append_event(c["sid"], "assistant/message",
+                                   {"content": txt[:4000]}, role=role,
+                                   surface=True, wid=c["wid"])
+    summary = ""
+    if isinstance(r, dict):
+        summary = str(r.get("reason") or r.get("summary") or "")[:160]
+    session_store.append_event(
+        c["sid"], "model/step",
+        {"action": kind, "thinking": summary,
+         "context_used": "session:%s" % c["sid"]},
+        role=role, wid=c["wid"])
+
+
+def _wrap(role: str, kind: str, fn: Callable) -> Callable:
+    """包住模型调用：设置当前角色视图 → 调用 → 写会话日志。"""
+    def w(*a, **kw):
+        c = cur_session()
+        set_session(c["sid"], c["wid"], role)
+        r = fn(*a, **kw) or {}
+        try:
+            _record_model(role, kind, r)
+        except Exception:                                   # noqa: BLE001
+            pass
+        return r
+    return w
+
+
+def _resolve_workspace(task_id: str, workspace: str = "") -> Dict[str, str]:
+    """显式工作空间 > 任务自带 workspace > 项目根（default workspace）。"""
+    if workspace:
+        ws = session_store.ensure_workspace(workspace)
+        return {"wid": ws["id"], "path": workspace}
+    if task_id:
+        meta = pheromone.meta(task_id) or {}
+        p = str(meta.get("workspace") or "")
+        if p and Path(p).is_dir():
+            ws = session_store.ensure_workspace(p, meta.get("title", ""))
+            return {"wid": ws["id"], "path": p}
+    p = str(ROOT)
+    ws = session_store.ensure_workspace(p, "Forge 默认工作空间")
+    return {"wid": ws["id"], "path": p}
+
+
+# ═══════════════════════════════════════════════════════════════
 # 四模型自动工作流 —— 一次前端请求 = 四模型各按职责走一圈
 #   ★ 与 cycle() 的区别：cycle 是固定顺序流水线（前端没在用）；
 #     run_round 是状态机，决定谁开工、谁挂起、谁主动提请求，
 #     并且"检查通过才发布"是硬闸门（forge/workflow.py）。
 # ═══════════════════════════════════════════════════════════════
 _WF = workflow.WorkflowEngine(
-    clarify=lambda message, model: clarify(message, model),
-    ask=lambda message, slots, model="", round_no=1, task_id="":
-        ask(message, slots, model=model, round_no=round_no, task_id=task_id),
-    audit=lambda md, message, task_id="", **kw:
-        audit(md, message, task_id=task_id, **kw),
-    optimize=lambda task_id="", model="", **kw:
-        optimize(model=model, task_id=task_id),
+    clarify=_wrap("guide", "clarify", lambda *a, **kw: clarify(*a, **kw)),
+    ask=_wrap("guide", "ask", lambda *a, **kw: ask(*a, **kw)),
+    audit=_wrap("checker", "audit", lambda md, message, task_id="", **kw:
+                audit(md, message, task_id=task_id, **kw)),
+    optimize=_wrap("optimizer", "optimize", lambda task_id="", model="", **kw:
+                   optimize(model=model, task_id=task_id)),
     # ★ 追问实审 / 全程旁听 / 四套记忆校准 / 发布前检查
     check_questions=lambda task_id, message, questions, model="", round_no=1:
         audit_questions(task_id, message, questions, model=model, round_no=round_no),
@@ -1735,11 +1854,30 @@ _WF = workflow.WorkflowEngine(
 
 def run_round(task_id: str, message: str, slots: Optional[Dict] = None,
               model: str = "", round_no: int = 1,
-              mode: str = "requirement") -> Dict[str, Any]:
+              mode: str = "requirement", workspace: str = "") -> Dict[str, Any]:
     """前端每次对话都走这里 —— 返回的不是"某个模型的回答"，
-    而是四个模型这一轮各自做了什么/在等什么，加上给你的内容和待办卡片。"""
-    return _WF.run(task_id, message, slots=slots, model=model,
-                   round_no=round_no, mode=mode)
+    而是四个模型这一轮各自做了什么/在等什么，加上给你的内容和待办卡片。
+
+    ★ 2026-12-10：先把这句用户原话写进**按 workspace 隔离的会话日志**，
+      之后每个模型看到的都是带历史的 messages[]，不是临时拼的记忆串。
+    """
+    info = _resolve_workspace(task_id, workspace)
+    sess = session_store.new_session(info["path"], session_id=task_id or "")
+    sid, wid = sess["session"], sess["workspace"]
+    session_store.append_event(
+        sid, "user/message",
+        {"content": message, "source": "user", "slots": slots or {},
+         "round": round_no},
+        surface=True, wid=wid)
+    set_session(sid, wid, "guide")
+    r = _WF.run(sid, message, slots=slots, model=model,
+                round_no=round_no, mode=mode)
+    try:
+        r["session"] = {"id": sid, "workspace": wid,
+                        "context": session_store.context_size(sid, wid=wid)}
+    except Exception:                                       # noqa: BLE001
+        pass
+    return r
 
 
 def _slot_fallback(message: str) -> List[Dict]:
@@ -2668,6 +2806,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"log": client_log_tail(60)})
         elif p == "/api/perms":
             self._json(get_perms())
+        elif p == "/api/workspaces":
+            # 按项目目录隔离的工作空间 + 各自的会话列表（对齐 DSH 的 workspace.json）
+            self._json({"workspaces": session_store.list_workspaces()})
+        elif p == "/api/session/history":
+            # ★ 聊天记录的真相源在服务端，不在浏览器本地
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            params = {}
+            for kv in q.split("&"):
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    params[k] = urllib.request.unquote(v)
+            sid = params.get("task") or params.get("session") or ""
+            role = params.get("role") or "guide"
+            wid = params.get("workspace") or session_store.workspace_of_session(sid)
+            self._json({
+                "session": sid, "workspace": wid, "role": role,
+                "messages": session_store.rebuild_context(sid, role, wid=wid) if sid else [],
+                "surface": session_store.project_surface(sid, role, wid=wid) if sid else [],
+                "context": session_store.context_size(sid, role, wid) if sid else {},
+                "events": len(session_store.load_events(sid, wid=wid)) if sid else 0,
+            })
         elif p == "/api/log":
             q = self.path.split("?", 1)[1] if "?" in self.path else ""
             tid = ""
@@ -2698,7 +2857,8 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/tasks/open", "/api/pickfolder", "/api/perms", "/api/pickfolder",
                          "/api/registry/upsert",
                          "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
-                         "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
+                         "/api/watch/start", "/api/watch/stop", "/api/watch/report",
+                         "/api/session/compact"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -2723,7 +2883,8 @@ class Handler(BaseHTTPRequestHandler):
                    "/api/tasks/open", "/api/pickfolder", "/api/perms",
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
                    "/api/keytest",
-                   "/api/watch/start", "/api/watch/stop", "/api/watch/report")
+                   "/api/watch/start", "/api/watch/stop", "/api/watch/report",
+                   "/api/session/compact")
         if not msg and route not in _NO_MSG:
             self._json({"error": "empty message"}, 400)
             return
@@ -2746,6 +2907,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/watch/report":
                 self._json(daily_report())
+                return
+            if route == "/api/session/compact":
+                sid = body.get("task") or body.get("session") or ""
+                wid = body.get("workspace") or session_store.workspace_of_session(sid)
+                summary = body.get("summary") or ""
+                if not sid or not summary:
+                    self._json({"ok": False, "error": "task 和 summary 必填"}, 400)
+                else:
+                    self._json(session_store.write_compaction(
+                        sid, summary, model=body.get("model") or "", wid=wid))
                 return
             if route == "/api/audit":
                 self._json(audit(body.get("md") or "", body.get("message") or "",
@@ -2881,7 +3052,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(run_round(
                     _tid, msg, slots=body.get("slots") or {}, model=mdl,
                     round_no=int(body.get("round") or 1),
-                    mode=body.get("mode") or "requirement"))
+                    mode=body.get("mode") or "requirement",
+                    workspace=body.get("workspace") or ""))
                 return
             if route == "/api/tools/draft":
                 # 优化模型造一支计算器（只造不装）

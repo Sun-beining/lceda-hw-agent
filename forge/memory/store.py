@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -30,10 +31,28 @@ from ..paths import MEM_ROOT
 ROOT = MEM_ROOT
 ROLES = ("guide", "executor", "checker", "optimizer")
 
+# ★ 2026-12-10：四本记忆按 workspace 隔离。
+#   默认（未设置）= 旧的全局路径，保证老数据与回归测试不受影响。
+_WS = threading.local()
+
+
+def set_workspace(wid: str) -> None:
+    """把当前线程切到某个 workspace —— 之后的 append/context 都读写它那四本记忆。"""
+    _WS.wid = str(wid or "")
+
+
+def cur_workspace() -> str:
+    return getattr(_WS, "wid", "") or ""
+
 
 def _path(role: str) -> Path:
     if role not in ROLES:
         raise ValueError("未知角色：%s（可选 %s）" % (role, "/".join(ROLES)))
+    wid = cur_workspace()
+    if wid:
+        # 延迟导入避免循环：session 只依赖 paths，不依赖 memory
+        from ..session import mem_path
+        return mem_path(wid, role)
     ROOT.mkdir(parents=True, exist_ok=True)
     return ROOT / ("%s.jsonl" % role)
 
