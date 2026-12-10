@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>铸板 Forge · 一轮对话时序图</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         margin: 24px; color: #1f2328; background: #fff; line-height: 1.6; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
+  h2 { font-size: 16px; font-weight: 600; margin: 28px 0 10px; }
+  .sub { color: #656d76; font-size: 13px; margin-bottom: 18px; }
+  .wrap { overflow-x: auto; border: 1px solid #d0d7de; border-radius: 8px; padding: 12px; }
+  svg { display: block; min-width: 980px; }
+  .note { font-size: 12.5px; color: #656d76; margin-top: 8px; }
+  table { border-collapse: collapse; font-size: 13px; width: 100%; max-width: 1100px; }
+  th, td { border: 1px solid #d0d7de; padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; font-weight: 600; }
+  code { background: #f6f8fa; padding: 1px 4px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+
+<h1>铸板 Forge · 一轮对话的程序时序</h1>
+<p class="sub">纯 SVG 版本，不依赖 Mermaid 或网络。完整文字说明见 <code>docs/程序时序_一轮对话全链路.md</code></p>
+
+<h2>图 1 · 入口与会话登记</h2>
+<div class="wrap">
+<svg viewBox="0 0 1100 810" width="1100" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>入口与会话登记时序</title>
+<desc>用户发送、前端请求、Handler 判断意图、状态机登记 workspace 与会话、落盘并返回。</desc>
+<defs>
+<marker id="a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+<rect x="35" y="28" width="110" height="34" rx="6" fill="#EAF3DE" stroke="#3B6D11" stroke-width="0.5"/>
+<text x="90" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">用户</text>
+<rect x="215" y="28" width="110" height="34" rx="6" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="270" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">前端</text>
+<rect x="395" y="28" width="110" height="34" rx="6" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.5"/>
+<text x="450" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">Handler</text>
+<rect x="575" y="28" width="110" height="34" rx="6" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/>
+<text x="630" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">会话层</text>
+<rect x="755" y="28" width="110" height="34" rx="6" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"/>
+<text x="810" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">状态机</text>
+<rect x="935" y="28" width="110" height="34" rx="6" fill="#FAEEDA" stroke="#854F0B" stroke-width="0.5"/>
+<text x="990" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">存储</text>
+<g stroke="#B4B2A9" stroke-width="1" stroke-dasharray="4 4">
+<line x1="90" y1="62" x2="90" y2="790"/><line x1="270" y1="62" x2="270" y2="790"/>
+<line x1="450" y1="62" x2="450" y2="790"/><line x1="630" y1="62" x2="630" y2="790"/>
+<line x1="810" y1="62" x2="810" y2="790"/><line x1="990" y1="62" x2="990" y2="790"/>
+</g>
+<g font-size="12.5" fill="#1f2328">
+<path d="M90 100 L266 100" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="178" y="94" text-anchor="middle">输入并回车</text>
+<path d="M270 140 L296 140 L296 156 L270 156" fill="none" stroke="#185FA5" stroke-width="1.5"/>
+<text x="330" y="148">显示消息 · 清空输入框</text>
+<path d="M270 190 L446 190" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="358" y="184" text-anchor="middle">POST /api/round</text>
+<path d="M450 230 L476 230 L476 246 L450 246" fill="none" stroke="#5F5E5A" stroke-width="1.5"/>
+<text x="510" y="238">设置 Key · 判断意图</text>
+<rect x="30" y="266" width="1040" height="480" rx="10" fill="none" stroke="#B4B2A9" stroke-width="1" stroke-dasharray="5 4"/>
+<text x="42" y="282" font-size="12" font-weight="600" fill="#656d76">alt 意图分支</text>
+<path d="M450 310 L274 310" fill="none" stroke="#888780" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="362" y="304" text-anchor="middle" fill="#656d76">闲聊类：直接回话</text>
+<path d="M450 350 L806 350" fill="none" stroke="#534AB7" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="628" y="344" text-anchor="middle">任务类：run_round</text>
+<path d="M810 390 L634 390" fill="none" stroke="#0F6E56" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="722" y="384" text-anchor="middle">ensure_workspace</text>
+<path d="M630 430 L986 430" fill="none" stroke="#0F6E56" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="808" y="424" text-anchor="middle">写 workspace_index.json</text>
+<path d="M810 470 L634 470" fill="none" stroke="#0F6E56" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="722" y="464" text-anchor="middle">建 session · 写 user/message</text>
+<path d="M630 510 L986 510" fill="none" stroke="#0F6E56" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="808" y="504" text-anchor="middle">写 sessions/事件日志</text>
+<path d="M810 550 L836 550 L836 566 L810 566" fill="none" stroke="#534AB7" stroke-width="1.5"/>
+<text x="870" y="558">初始化四角色 · 读各自记忆</text>
+<path d="M450 600 L986 600" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="718" y="594" text-anchor="middle">写 activity.jsonl</text>
+<path d="M450 700 L274 700" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="362" y="694" text-anchor="middle">返回 workflow 结果</text>
+<path d="M270 740 L626 740" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a1)"/>
+<text x="448" y="734" text-anchor="middle">切任务时拉服务端聊天记录</text>
+</g>
+</svg>
+</div>
+<p class="note">图 1 覆盖了会话日志的写入点。四模型内部的动作在图 2。</p>
+
+<h2>图 2 · 四模型工作一圈</h2>
+<div class="wrap">
+<svg viewBox="0 0 1100 1000" width="1100" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>四模型工作一圈时序</title>
+<desc>状态机按 slots 决定追问或出稿，检查模型实审与终审，优化模型旁听，各阶段写信息素与会话事件。</desc>
+<defs>
+<marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+<rect x="35" y="28" width="110" height="34" rx="6" fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"/>
+<text x="90" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">状态机</text>
+<rect x="215" y="28" width="110" height="34" rx="6" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="270" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">指导</text>
+<rect x="395" y="28" width="110" height="34" rx="6" fill="#FCEBEB" stroke="#A32D2D" stroke-width="0.5"/>
+<text x="450" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">检查</text>
+<rect x="575" y="28" width="110" height="34" rx="6" fill="#FAEEDA" stroke="#854F0B" stroke-width="0.5"/>
+<text x="630" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">优化</text>
+<rect x="755" y="28" width="110" height="34" rx="6" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/>
+<text x="810" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">会话层</text>
+<rect x="935" y="28" width="110" height="34" rx="6" fill="#F1EFE8" stroke="#5F5E5A" stroke-width="0.5"/>
+<text x="990" y="45" font-size="13" text-anchor="middle" dominant-baseline="central">存储</text>
+<g stroke="#B4B2A9" stroke-width="1" stroke-dasharray="4 4">
+<line x1="90" y1="62" x2="90" y2="980"/><line x1="270" y1="62" x2="270" y2="980"/>
+<line x1="450" y1="62" x2="450" y2="980"/><line x1="630" y1="62" x2="630" y2="980"/>
+<line x1="810" y1="62" x2="810" y2="980"/><line x1="990" y1="62" x2="990" y2="980"/>
+</g>
+<g font-size="12.5" fill="#1f2328">
+<rect x="30" y="74" width="1040" height="440" rx="10" fill="none" stroke="#185FA5" stroke-width="1" stroke-dasharray="5 4"/>
+<text x="42" y="90" font-size="12" font-weight="600" fill="#656d76">分支 A · slots 为空 → 追问</text>
+<path d="M90 118 L266 118" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="178" y="112" text-anchor="middle">clarify 生成追问</text>
+<path d="M270 158 L986 158" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="628" y="152" text-anchor="middle">检索知识库与复用 · 调用模型 · 写 guide 记忆</text>
+<path d="M270 198 L94 198" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="178" y="192" text-anchor="middle">返回 questions</text>
+<path d="M90 238 L986 238" fill="none" stroke="#854F0B" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="538" y="232" text-anchor="middle">写 questions 信息素</text>
+<path d="M90 278 L446 278" fill="none" stroke="#A32D2D" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="268" y="272" text-anchor="middle">实审追问 · 规则 + LLM</text>
+<path d="M450 318 L986 318" fill="none" stroke="#A32D2D" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="718" y="312" text-anchor="middle">写 question_audit / 打回日志</text>
+<path d="M90 358 L986 358" fill="none" stroke="#854F0B" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="538" y="352" text-anchor="middle">写 precheck · 不过则重问一次</text>
+<path d="M90 398 L806 398" fill="none" stroke="#534AB7" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="448" y="392" text-anchor="middle">写 assistant/message + model/step</text>
+<path d="M90 438 L446 438" fill="none" stroke="#A32D2D" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="268" y="432" text-anchor="middle">checker observe 旁听</text>
+<path d="M90 478 L626 478" fill="none" stroke="#854F0B" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="358" y="472" text-anchor="middle">optimizer observe 旁听</text>
+<rect x="30" y="528" width="1040" height="440" rx="10" fill="none" stroke="#A32D2D" stroke-width="1" stroke-dasharray="5 4"/>
+<text x="42" y="544" font-size="12" font-weight="600" fill="#656d76">分支 B · slots 有值 → 出稿</text>
+<path d="M90 574 L266 574" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="178" y="568" text-anchor="middle">ask 出稿</text>
+<path d="M270 614 L986 614" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="628" y="608" text-anchor="middle">检索 · 模型组织 · 计算器 · 引用闸门</text>
+<path d="M270 654 L94 654" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="178" y="648" text-anchor="middle">返回 md + spec 信息素</text>
+<path d="M90 694 L986 694" fill="none" stroke="#854F0B" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="538" y="688" text-anchor="middle">写 draft（待审，不是产物）</text>
+<path d="M90 734 L446 734" fill="none" stroke="#A32D2D" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="268" y="728" text-anchor="middle">audit 终审</text>
+<path d="M450 774 L986 774" fill="none" stroke="#A32D2D" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="718" y="768" text-anchor="middle">pass → verdict + artifact 信息素</text>
+<path d="M450 814 L986 814" fill="none" stroke="#A32D2D" stroke-width="1.5" stroke-dasharray="6 3" marker-end="url(#a2)"/>
+<text x="718" y="808" text-anchor="middle" fill="#A32D2D">rework → 撤销 spec + 打回日志 + consult</text>
+<path d="M90 854 L806 854" fill="none" stroke="#534AB7" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="448" y="848" text-anchor="middle">写 assistant/message + model/step</text>
+<path d="M90 894 L626 894" fill="none" stroke="#854F0B" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="358" y="888" text-anchor="middle">优化模型按信号决定是否启动</text>
+<path d="M90 944 L266 944" fill="none" stroke="#185FA5" stroke-width="1.5" marker-end="url(#a2)"/>
+<text x="178" y="938" text-anchor="middle">返回 published 或 await_approval</text>
+</g>
+</svg>
+</div>
+<p class="note">虚线框是分支，不是同时发生。打回分支里稿子不发布，只给用户看意见和待批卡片。</p>
+
+<h2>文件流转速查</h2>
+<table>
+<tr><th>文件</th><th>写入时机</th><th>内容</th></tr>
+<tr><td><code>workspace_index.json</code></td><td>每轮开头</td><td>项目目录 → workspace 标识与会话列表</td></tr>
+<tr><td><code>sessions/&lt;sid&gt;.jsonl</code></td><td>每轮开头 / 模型输出后</td><td>user/message、assistant/message、model/step</td></tr>
+<tr><td><code>memory/&lt;role&gt;.jsonl</code></td><td>模型出结果时</td><td>四本各自记忆，按 workspace 隔离</td></tr>
+<tr><td><code>pheromone/&lt;task&gt;.jsonl</code></td><td>各阶段</td><td>questions / precheck / draft / spec / verdict / artifact / observation</td></tr>
+<tr><td><code>rework_log.jsonl</code></td><td>每次打回</td><td>被打回的原文 + 意见 + 第几次</td></tr>
+<tr><td><code>activity.jsonl</code></td><td>每阶段</td><td>耗时、token、费用、结论一句话</td></tr>
+</table>
+
+</body>
+</html>
