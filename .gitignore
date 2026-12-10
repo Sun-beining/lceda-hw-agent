@@ -24,3 +24,4 @@ build/
 dist/
 *.spec
 tmp_ls/
+.git_commit_msg.txt

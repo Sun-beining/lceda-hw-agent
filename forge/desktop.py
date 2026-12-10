@@ -74,7 +74,48 @@ def _serve_in_thread(port: int) -> threading.Thread:
     return th
 
 
+class _Tee:
+    """同时写到控制台和文件 —— 打包后没有控制台可看，但文件能事后查。"""
+
+    def __init__(self, *streams):
+        self.streams = [x for x in streams if x]
+
+    def write(self, data):
+        for st in self.streams:
+            try:
+                st.write(data)
+                st.flush()
+            except Exception:                             # noqa: BLE001
+                pass
+        return len(data)
+
+    def flush(self):
+        for st in self.streams:
+            try:
+                st.flush()
+            except Exception:                             # noqa: BLE001
+                pass
+
+    def isatty(self):
+        return False
+
+
+def _open_app_log():
+    """把 stdout/stderr 复制一份到 .forge_memory/app.log —— 这是我能读到的"控制台"。"""
+    try:
+        from .paths import MEM_ROOT
+        MEM_ROOT.mkdir(parents=True, exist_ok=True)
+        f = open(MEM_ROOT / "app.log", "a", encoding="utf-8", buffering=1)
+        f.write("\n==== %s 启动 ====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        sys.stdout = _Tee(sys.__stdout__, f)
+        sys.stderr = _Tee(sys.__stderr__, f)
+        return f
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
 def main(argv=None) -> int:
+    _logf = _open_app_log()
     ap = argparse.ArgumentParser(prog="forge.desktop", description=APP_TITLE)
     ap.add_argument("--port", type=int, default=8810)
     ap.add_argument("--browser", action="store_true", help="调试：用默认浏览器打开")
@@ -83,6 +124,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     port = _free_port(a.port)
+    print("[i] 端口 %d，数据目录 %s" % (port, __import__("forge.paths", fromlist=["MEM_ROOT"]).MEM_ROOT))
     _serve_in_thread(port)
     if not _wait_ready(port):
         print("[x] 服务没起来，端口 %d" % port)

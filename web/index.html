@@ -105,6 +105,25 @@
   main.chat{display:flex;flex-direction:column;min-width:0;min-height:0;border-right:1px solid var(--line)}
   .art{display:flex;flex-direction:column;min-width:0;min-height:0;background:#fff}
 
+  /* ⑧ 首屏引导（没任务时挡住一切） */
+  /* z-index 必须低于 .modal(50)：否则点"创建第一个任务"弹出的窗口被挡住 */
+  .firstrun{position:fixed;inset:0;z-index:40;background:var(--bg);
+    display:flex;align-items:center;justify-content:center;padding:24px}
+  .firstrun[hidden]{display:none}
+  .fr-box{text-align:center;max-width:440px}
+  .fr-logo{width:56px;height:56px;border-radius:16px;margin:0 auto 18px;
+    background:linear-gradient(140deg,#12b3a3,#0a7f75);display:grid;place-items:center;
+    color:#fff;font-weight:700;font-size:24px}
+  .fr-box h2{font-size:19px;font-weight:600;margin:0 0 10px;color:var(--ink)}
+  .fr-box p{font-size:13px;line-height:1.75;color:var(--muted);margin:0 0 20px}
+  .fr-box p b{color:var(--ink-2)}
+  .fr-btn{border:0;border-radius:12px;padding:11px 26px;font:inherit;font-size:14px;
+    font-weight:600;color:#fff;cursor:pointer;
+    background:linear-gradient(140deg,#12b3a3,#0a7f75);
+    box-shadow:0 6px 18px rgba(12,150,135,.25)}
+  .fr-btn:hover{filter:brightness(1.06)}
+  .fr-tip{font-size:11.5px;color:var(--tertiary,#9aa8aa);margin:18px 0 0;line-height:1.7}
+
   /* ⑥ 模态窗口 */
   .modal{position:fixed;inset:0;z-index:50;background:rgba(16,38,42,.28);
          display:flex;align-items:center;justify-content:center;padding:24px}
@@ -534,6 +553,19 @@
       </div>
   </aside>
 
+</div>
+
+<!-- ⑧ 首屏：一个任务都没有时，只显示"创建第一个任务" -->
+<div class="firstrun" id="firstRun" hidden>
+  <div class="fr-box">
+    <div class="fr-logo">铸</div>
+    <h2>还没有任务</h2>
+    <p>一个任务 = <b>一个工作空间（文件夹）</b> + 一段对话 + 一份产物。<br>
+       建好之后，四个模型才会开始干活。</p>
+    <button class="fr-btn" id="frBtn">创建第一个任务</button>
+    <p class="fr-tip">为什么必须先建任务：模型的每一次产出都要落到某块"任务板"上，
+      否则交接、日志、产物都没地方放。</p>
+  </div>
 </div>
 
 <div id="ctxmenu"></div>
@@ -1072,6 +1104,7 @@ async function loadTasks() {
   try {
     const d = await (await fetch("/api/pheromone")).json();
     const ts = d.tasks || [];
+    gateFirstRun(ts.length);
     if (!ts.length) {
       box.innerHTML = `<div class="hint" style="padding:8px 10px">还没有任务 —— 点上面 ＋ 新建一个。</div>`;
       return;
@@ -2098,6 +2131,26 @@ async function renderTasks(box) {
     box.innerHTML = `<p class="hint">读任务失败：${esc(String(e.message || e))}</p>`;
   }
 }
+
+/* ══ 首屏门禁：一个任务都没有时，整个界面只留"创建第一个任务" ══
+   ★ 用户实测反馈（2026-12-10）：没建任务就能在对话框里说话，
+     模型直接开始追问 —— 但那时没有任务板，产出无处安放。 */
+function gateFirstRun(n) {
+  const fr = document.getElementById("firstRun");
+  if (!fr) return;
+  const show = n === 0;
+  if (fr.hidden === !show) return;      // 状态没变就不动
+  fr.hidden = !show;
+  const inp = document.getElementById("input");
+  const send = document.getElementById("send");
+  if (inp) inp.disabled = show;
+  if (send) send.disabled = show;
+}
+
+(function wireFirstRun() {
+  const b = document.getElementById("frBtn");
+  if (b) b.onclick = () => renderPanel("tasks");   // 直接弹任务创建窗口
+})();
 
 /* 切换任务：换对话、换产物（各自独立的 localStorage 分区） */
 function switchTask(id) {
