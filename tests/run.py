@@ -303,24 +303,24 @@ print("=" * 66)
 
 # 阳：正常调用必须算出真值，且标签被规范化
 _txt = "线宽取 [CALC:trace_width_ipc2221(current_a=1.0, delta_t_c=10)] 即可。"
-_out, _rows, _bad, _mism = sv.calc_fill(_txt)
+_out, _rows, _bad, _mism, _w = sv.calc_fill(_txt)
 ok("计算器被执行（有结果）", len(_rows) == 1 and not _bad, str(_bad)[:100])
 ok("结果被回填进正文", "mm" in _out and "[CALC:trace_width_ipc2221]" in _out, _out[:120])
 ok("回填的值就是函数值（不是模型猜的）",
    str(_rows[0]["value"]) in _out if _rows else False, _out[:120])
 
 # 阴：中文参数名 → 必须报错，不许静默塞进第一个参数
-_out2, _rows2, _bad2, _m2 = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(瞎写=1.0)]")
+_out2, _rows2, _bad2, _m2, _w2 = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(瞎写=1.0)]")
 ok("中文参数名 → 报错而不是静默通过", len(_bad2) == 1 and not _rows2, str(_bad2)[:120])
 
 # 阳：模型写别名/顺序对但名字不对 → 位置回填，必须算出来
-_out2b, _rows2b, _bad2b, _m2b = sv.calc_fill(
+_out2b, _rows2b, _bad2b, _m2b, _w2b = sv.calc_fill(
     "日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
 ok("别名/错名 → 位置回填后算出 500 mAh/天",
    len(_rows2b) == 1 and "500" in _out2b and not _bad2b, _out2b[:100] + str(_bad2b)[:80])
 
 # 阴：不存在的计算器 → 必须报错
-_out3, _rows3, _bad3, _m3 = sv.calc_fill("[CALC:no_such_calc(x=1)]")
+_out3, _rows3, _bad3, _m3, _w3 = sv.calc_fill("[CALC:no_such_calc(x=1)]")
 ok("不存在的计算器 → 报错", len(_bad3) == 1 and not _rows3, str(_bad3)[:120])
 
 # 心算必须被单独抓出来，且不污染"文献引用率"
@@ -337,7 +337,7 @@ _c2 = sv.cite.check("线宽 0.51 mm [CALC:trace_width_ipc2221]\n", min_ratio=0.8
 ok("全走计算器 → calc_ok=True", _c2.detail().get("calc_ok") is True)
 
 # ★ 缺计算器不许留在正文里冒充引用
-_out4, _rows4, _bad4, _m4 = sv.calc_fill("每晚耗电 [CALC:no_such_calc_xyz(n=10, y=3)]")
+_out4, _rows4, _bad4, _m4, _w4 = sv.calc_fill("每晚耗电 [CALC:no_such_calc_xyz(n=10, y=3)]")
 ok("缺计算器 → 正文里换成显眼标记", "计算器缺失:no_such_calc_xyz" in _out4, _out4[:100])
 ok("缺计算器 → 原始 [CALC:...] 不残留", "[CALC:no_such_calc_xyz(" not in _out4)
 
@@ -381,7 +381,7 @@ except Exception as e:                                    # noqa: BLE001
     ok("system prompt 能正常构造", False, str(e)[:80])
 
 # ★ 回归：带大写字母的计算器名必须能被识别（2026-12-08 真踩：[a-z0-9_] 吃掉 mAh）
-_out5, _rows5, _bad5, _m5 = sv.calc_fill("日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
+_out5, _rows5, _bad5, _m5, _w5 = sv.calc_fill("日充电量 [CALC:solar_daily_mAh(P=1, h_peak=4, eta=0.4, V_batt=3.2)]")
 ok("大写字母的计算器名（solar_daily_mAh）能被识别",
    len(_rows5) == 1 and "500" in _out5, _out5[:100])
 ok("大写名调用后不残留", "[CALC:solar_daily_mAh(" not in _out5)
@@ -573,24 +573,24 @@ print()
 print("=" * 66)
 print("  [15] 模型写的数 ≠ 计算器算的数 → 以计算器为准并记录")
 print("=" * 66)
-_o, _r, _b, _mm = sv.calc_fill(
+_o, _r, _b, _mm, _ww = sv.calc_fill(
     "结温 152.5 degC [CALC:temperature_rise_c(power_w=0.51, theta_ja_c_per_w=250)]")
 ok("数值不符 → 用计算器的数覆盖", "127.5" in _o and "152.5" not in _o, _o[:90])
 ok("数值不符 → 记进 mismatch", len(_mm) == 1 and _mm[0]["模型写的"].startswith("152.5"),
    str(_mm)[:120])
-_o2, _r2, _b2, _mm2 = sv.calc_fill(
+_o2, _r2, _b2, _mm2, _ww2 = sv.calc_fill(
     "功耗 **0.51 W** [CALC:power_w(v_volt=1.7, i_ma=300)]")
 ok("数值一致 → 不重复输出", _o2.count("0.51") == 1, _o2[:90])
 ok("数值一致 → 不算 mismatch", len(_mm2) == 0, str(_mm2)[:80])
 ok("加粗标记不被破坏", _o2.count("**") % 2 == 0, _o2[:90])
 
 # ★ 模型爱写空格分隔的参数，不能强迫它背我的括号格式
-_o3, _r3, _b3, _m3 = sv.calc_fill("温升 [CALC:temperature_rise_c P=0.51 theta_ja=60]")
+_o3, _r3, _b3, _m3, _ww3 = sv.calc_fill("温升 [CALC:temperature_rise_c P=0.51 theta_ja=60]")
 ok("空格分隔参数也能执行", len(_r3) == 1 and "30.6" in _o3, _o3[:90])
-_o4, _r4, _b4, _m4 = sv.calc_fill("温升 [CALC:temperature_rise_c(P=0.51, theta_ja=60)]")
+_o4, _r4, _b4, _m4, _ww4 = sv.calc_fill("温升 [CALC:temperature_rise_c(P=0.51, theta_ja=60)]")
 ok("括号逗号格式也能执行", len(_r4) == 1 and "30.6" in _o4, _o4[:90])
 # 裸标签是"已回填的成品"，不许再执行一遍（会因缺参报错把好文档弄脏）
-_o5, _r5, _b5, _m5 = sv.calc_fill("功耗 [CALC:power_w]")
+_o5, _r5, _b5, _m5, _ww5 = sv.calc_fill("功耗 [CALC:power_w]")
 ok("裸标签 → 原样保留、不报错", _o5 == "功耗 [CALC:power_w]" and not _b5, _o5)
 
 print()
@@ -845,6 +845,40 @@ ok("错误落盘", len(_tail) == 2, len(_tail))
 ok("落盘内容含原始消息", "is not a function" in _tail[0]["msg"], _tail[0]["msg"][:50])
 ok("带 stack 与 url", "index.html" in _tail[0]["stack"] and "8810" in _tail[0]["url"])
 ok("空日志不炸", (sv.CLIENT_LOG.unlink() or True) and sv.client_log_tail() == [])
+
+
+print()
+print("=" * 66)
+print("  [27] 量级哨兵：算得出数 ≠ 算得对（实测踩到的 1000 倍错误）")
+print("=" * 66)
+# 用户那份文档把 iout_ma 传成 0.3（把 A 当 mA），结温算成 40.03℃
+_o_w, _r_w, _b_w, _m_w, _warn_w = sv.calc_fill(
+    "结温 [CALC:ldo_junction_temp(vin_v=5, vout_v=3.3, iout_ma=0.3, theta_ja_c_per_w=60, ta_c=40)]")
+ok("错误传参照样算出数（所以必须靠哨兵）",
+   abs(_r_w[0]["value"] - 40.0306) < 0.01, _r_w[0]["value"])
+ok("哨兵抓出「A 当 mA」", any("A 当 mA" in x["why"] for x in _warn_w), str(_warn_w)[:120])
+ok("哨兵抓出「温升不足 1℃」",
+   any("温升不足" in x["why"] for x in _warn_w), str(_warn_w)[:160])
+
+# 正确传参：70.6℃，无警告
+_o_r, _r_r, _b_r, _m_r, _warn_r = sv.calc_fill(
+    "结温 [CALC:ldo_junction_temp(vin_v=5, vout_v=3.3, iout_ma=300, theta_ja_c_per_w=60, ta_c=40)]")
+ok("正确传参算出 70.6℃（手算一致）", abs(_r_r[0]["value"] - 70.6) < 0.01, _r_r[0]["value"])
+ok("正确传参没有哨兵告警", _warn_r == [], str(_warn_r)[:80])
+# 最坏工况 109.4℃ —— 证明原文档"方案成立"的结论是错的
+_o_b, _r_b, _b_b, _m_b, _warn_b = sv.calc_fill(
+    "最坏 [CALC:ldo_junction_temp(vin_v=5.5, vout_v=3.3, iout_ma=300, theta_ja_c_per_w=90, ta_c=50)]")
+ok("最坏工况 109.4℃ > 100℃ 判据（原结论反了）",
+   _r_b[0]["value"] > 100, _r_b[0]["value"])
+# 阻抗哨兵
+_o_z, _r_z, _b_z, _m_z, _warn_z = sv.calc_fill(
+    "阻抗 [CALC:microstrip_z0(w_mm=2, h_mm=0.2, er=4.3)]")
+ok("阻抗不在 20~200Ω 时告警", any("20~200" in x["why"] for x in _warn_z), str(_warn_z)[:100])
+
+# prompt 里必须有参数签名（否则模型只能猜单位）
+_cat = sv._calc_catalog()
+ok("计算器清单带参数名", any("ldo_junction_temp(" in l for l in _cat))
+ok("参数名里带单位后缀", any("iout_ma" in l for l in _cat))
 
 print()
 print("=" * 66)

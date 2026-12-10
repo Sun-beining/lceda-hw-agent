@@ -304,6 +304,24 @@
             font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#0b5f57}
   .doc pre{max-width:100%;overflow-wrap:anywhere;background:#f6fafa;border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow:auto;
            font-size:12.5px;line-height:1.55;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#234}
+  /* 表格（之前完全没渲染，满篇竖线） */
+  .tblwrap{overflow-x:auto;margin:10px 0}
+  .doc table,.bubble table{border-collapse:collapse;width:100%;font-size:12.5px;min-width:320px}
+  .doc th,.bubble th{background:#f4faf9;text-align:left;font-weight:600;color:var(--ink);
+    padding:6px 9px;border:1px solid #e3efef;white-space:nowrap}
+  .doc td,.bubble td{padding:6px 9px;border:1px solid #e3efef;color:var(--ink-2);
+    vertical-align:top;overflow-wrap:anywhere}
+  .doc tbody tr:nth-child(even),.bubble tbody tr:nth-child(even){background:#fbfdfd}
+  /* 代码块 + 复制 */
+  .codeblk{position:relative;margin:10px 0}
+  .codeblk pre{margin:0;background:#f6fafa;border:1px solid var(--line);border-radius:10px;
+    padding:12px 14px;overflow:auto;font-size:12.5px;line-height:1.55}
+  .codeblk .cbtn{position:absolute;top:7px;right:8px;border:1px solid var(--line-strong);
+    background:#fff;border-radius:6px;font-size:11px;padding:1px 7px;cursor:pointer;
+    color:var(--muted);opacity:0;transition:opacity .12s}
+  .codeblk:hover .cbtn{opacity:1}
+  .codeblk .cbtn:hover{color:var(--accent-ink);border-color:var(--accent)}
+  .doc hr,.bubble hr{border:0;border-top:1px solid var(--line);margin:14px 0}
   .doc .callout{border-left:3px solid var(--accent);background:#f4fbfa;padding:10px 13px;border-radius:0 10px 10px 0;
                 margin:10px 0;font-size:13px;color:#17564f}
   .doc .warn{border-left-color:var(--warn);background:var(--warn-bg);color:#6b4200}
@@ -1230,21 +1248,58 @@ function mdInline(x) {
   return esc(x).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
 }
 function mdBlock(md) {
-  const out = []; let inUl = false;
-  for (const raw of md.split("\n")) {
+  /* ★ 2026-12-10：补上**表格**和**代码块**。
+     之前只认列表/标题/引用，于是文档里满篇 `| 工况 | 输入 |` 全变成带竖线的段落，
+     代码块（主回路接线）也被当普通文字 —— 一看就不是正经 agent 的渲染。 */
+  const out = []; let inUl = false, inCode = false, codeBuf = [];
+  const closeUl = () => { if (inUl) { out.push("</ul>"); inUl = false; } };
+  const flushCode = () => {
+    if (!inCode) return;
+    const code = codeBuf.join("\n");
+    out.push(`<div class="codeblk"><button class="cbtn" data-code="${esc(code).replace(/"/g, "&quot;")}">复制</button>`
+      + `<pre><code>${esc(code)}</code></pre></div>`);
+    codeBuf = []; inCode = false;
+  };
+  const lines = md.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
     const l = raw.replace(/\s+$/, "");
+    // 代码围栏
+    if (/^\s*```/.test(l)) {
+      if (inCode) { flushCode(); }
+      else { closeUl(); inCode = true; codeBuf = []; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(raw); continue; }
+    // 表格：当前行有 | 且下一行是 |---|
+    if (/^\s*\|/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      closeUl();
+      const cells = h => h.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      const head = cells(l);
+      const rows = [];
+      i += 2;
+      while (i < lines.length && /^\s*\|/.test(lines[i])) { rows.push(cells(lines[i])); i++; }
+      i--;
+      out.push(`<div class="tblwrap"><table><thead><tr>`
+        + head.map(h => `<th>${mdInline(h)}</th>`).join("")
+        + `</tr></thead><tbody>`
+        + rows.map(r => `<tr>` + r.map(c => `<td>${mdInline(c)}</td>`).join("") + `</tr>`).join("")
+        + `</tbody></table></div>`);
+      continue;
+    }
     if (/^\s*[-*]\s+/.test(l)) {
       if (!inUl) { out.push("<ul>"); inUl = true; }
       out.push("<li>" + mdInline(l.replace(/^\s*[-*]\s+/, "")) + "</li>");
       continue;
     }
-    if (inUl) { out.push("</ul>"); inUl = false; }
+    closeUl();
     if (!l.trim()) continue;
     if (/^####?\s/.test(l)) { out.push("<h3>" + mdInline(l.replace(/^####?\s+/, "")) + "</h3>"); continue; }
     if (/^>\s?/.test(l)) { out.push('<div class="callout">' + mdInline(l.replace(/^>\s?/, "")) + "</div>"); continue; }
+    if (/^---+\s*$/.test(l)) { out.push('<hr>'); continue; }
     out.push("<p>" + mdInline(l) + "</p>");
   }
-  if (inUl) out.push("</ul>");
+  flushCode(); closeUl();
   return out.join("");
 }
 function splitMd(md) {
@@ -1725,6 +1780,18 @@ async function renderTools(box) {
 }
 
 /* 任务板：这是"切换另一个界面"，不是弹窗 */
+/* 代码块复制（事件委托：文档和气泡里的都管） */
+if (document.addEventListener) document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest(".cbtn");
+  if (!b) return;
+  const code = b.getAttribute("data-code") || "";
+  try {
+    navigator.clipboard.writeText(code);
+    b.textContent = "已复制";
+    setTimeout(() => { b.textContent = "复制"; }, 1200);
+  } catch (err) {}
+});
+
 /* ══ 控制台错误上报：让服务端能看到用户屏幕上的报错 ══
    ★ 用户 2026-12-10 问「你能读控制台我操作了什么吗」——
      我看不到你的浏览器，所以让错误自己走过来。 */
@@ -2253,6 +2320,9 @@ function stagesHtml(d) {
     : (nMental ? `<span class="no">未调用计算器</span>` : "");
   const mentalBadge = (nMental && !c.calc_ok)
     ? `<span class="no">${nMental} 行算式未走计算器</span>` : "";
+  const nSanity = (calc.sanity || []).length;
+  const sanityBadge = nSanity
+    ? `<span class="no">${nSanity} 笔计算结果可疑（单位/量级）</span>` : "";
   const nUnknown = (c.unknown || []).length;
   const unknownBadge = nUnknown
     ? `<span class="no">${nUnknown} 处引用了不存在的来源</span>` : "";
@@ -2275,8 +2345,9 @@ function stagesHtml(d) {
   const money = [tok, cost].filter(Boolean).join(" · ");
   // 计算器明细（可展开）
   const calcRows = (calc.executed || []).map(r =>
-    `<li><code>${esc(r.calc)}</code> → <b>${esc(String(r.value))} ${esc(r.unit || "")}</b>
-      <span class="muted">（${esc(JSON.stringify(r.inputs || {}))}）</span></li>`).join("");
+    `<li><code>${esc(r.calc)}</code> → <b${(r.warn || []).length ? ' style="color:var(--warn)"' : ""}>${esc(String(r.value))} ${esc(r.unit || "")}</b>
+      <span class="muted">（${esc(JSON.stringify(r.inputs || {}))}）</span>
+      ${(r.warn || []).map(w => `<div style="color:var(--warn);font-size:11.5px">⚠ ${esc(w)}</div>`).join("")}</li>`).join("");
   const calcBox = (nCalc || mism.length)
     ? `<details class="think" ${mism.length ? "open" : ""}>
         <summary>计算器真的算了这 ${nCalc} 笔（后端执行，非模型心算）${mism.length
@@ -2285,7 +2356,7 @@ function stagesHtml(d) {
           `<li><code>${esc(x.calc)}</code> 模型写 <b style="color:var(--warn)">${esc(x.模型写的)}</b>
             → 计算器算 <b>${esc(x.计算器算的)}</b></li>`).join("")}</ul></details>` : "";
   return `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${d.elapsed_ms}ms · ${thinkNote}`
-    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${unknownBadge} ${mismBadge} ${badBadge} ${dyn}</div>
+    + (money ? " · " + money : "") + ` · ${badge} ${calcBadge} ${mentalBadge} ${unexecBadge} ${unknownBadge} ${sanityBadge} ${mismBadge} ${badBadge} ${dyn}</div>
           <details class="think" ${nThink ? "open" : ""}><summary>执行过程（${(d.stages || []).length} 步${nThink ? "，含推理" : ""}）</summary><ul class="stages">${st}</ul></details>`
     + calcBox;
 }

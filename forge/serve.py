@@ -1553,6 +1553,30 @@ CALC_ALIAS = {
 }
 
 
+def _calc_sanity(name: str, kw: Dict[str, Any], r: Dict[str, Any]) -> List[str]:
+    """**量级哨兵**：算得出数不代表算得对。
+
+    ★ 2026-12-10 实测踩到：模型把 `iout_ma` 传成 0.3（把安培当毫安），
+      `ldo_junction_temp` 照样返回 40.03℃，文档据此判"方案成立"——
+      真实 Tj 是 70.6℃，最坏工况 109.4℃ **超标**。结论整个反了。
+      计算器只检查 >0，拦不住这种单位错误。
+    """
+    w: List[str] = []
+    th = kw.get("theta_ja_c_per_w")
+    for k, v in kw.items():
+        if k.endswith("_ma") and isinstance(v, (int, float)) and 0 < v < 1:
+            if th and th > 5:
+                w.append("%s=%.3g 太小（像是把 A 当 mA 传了）" % (k, v))
+    if th and th > 5 and isinstance(r.get("value"), (int, float)):
+        ta = kw.get("ta_c")
+        if isinstance(ta, (int, float)) and (r["value"] - ta) < 1:
+            w.append("温升不足 1℃，但热阻 %.0f ℃/W —— 功耗几乎为零，检查电流单位" % th)
+    if name.endswith("_z0") and isinstance(r.get("value"), (int, float)):
+        if not (20 <= r["value"] <= 200):
+            w.append("特征阻抗 %.1fΩ 不在 20~200Ω 常见区间" % r["value"])
+    return w
+
+
 def calc_fill(md: str) -> tuple:
     """★ 让计算器**真的执行**，而不是把公式抄给模型让它心算。
 
@@ -1561,7 +1585,7 @@ def calc_fill(md: str) -> tuple:
 
     返回 (新文本, 成功明细, 失败明细)。
     """
-    rows, bad, mismatches = [], [], []
+    rows, bad, mismatches, warnings = [], [], [], []
     def _coerce(param, raw: str):
         v = raw.strip().strip('"\'')
         ann = str(param.annotation)
@@ -1657,8 +1681,11 @@ def calc_fill(md: str) -> tuple:
             bad.append({"calc": name, "why": "%s: %s" % (type(e).__name__, str(e)[:80])})
             return "〔计算器报错:%s〕" % name
         val, unit = r.get("value"), r.get("unit") or ""
+        warn = _calc_sanity(name, kw, r)
+        if warn:
+            warnings.extend([{"calc": name, "why": x} for x in warn])
         rows.append({"calc": name, "inputs": kw, "value": val, "unit": unit,
-                     "formula": r.get("formula")})
+                     "formula": r.get("formula"), "warn": warn})
         txt = ("%s %s" % (val, unit)).strip()
         return "%s\x00[CALC:%s]" % (txt, name)     # \x00 标记"这段是数值"
 
@@ -1694,7 +1721,7 @@ def calc_fill(md: str) -> tuple:
         last = m.end()
     parts.append(src[last:])
     out = "".join(parts)
-    return out, rows, bad, mismatches
+    return out, rows, bad, mismatches, warnings
 
 
 TAGFIX_SYSTEM = """你只做一件事：给缺来源的技术断言**配标签**。
@@ -1760,8 +1787,11 @@ def _calc_catalog() -> List[str]:
             except Exception:                             # noqa: BLE001
                 continue
         if r:
-            calcs.append("- %s：%s（前提：%s）"
-                         % (name, r["formula"], "；".join(r["assumptions"][:2])))
+            # ★ 必须给**参数签名**：只给公式，模型会猜"iout 是安培还是毫安"
+            #   （实测把 300mA 传成 0.3，结温算成 40℃ 而不是 70.6℃）
+            _sig = ", ".join(p.name for p in inspect.signature(fn).parameters.values())
+            calcs.append("- %s(%s)：%s（前提：%s）"
+                         % (name, _sig, r["formula"], "；".join(r["assumptions"][:2])))
         else:
             doc = (fn.__doc__ or "").strip().splitlines()[0] if fn.__doc__ else name
             calcs.append("- %s：%s（必填参数 %d 个；前提见函数说明）" % (name, doc, npos))
@@ -2081,7 +2111,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     # ★★ 计算器真执行：把 [CALC:name(参数=值)] 跑成真数字，再回填进文档。
     #   这是"数字必须由计算器算出"从口号变成可验证事实的唯一办法。
     t = time.time()
-    md, calc_rows, calc_bad, calc_mism = calc_fill(md)
+    md, calc_rows, calc_bad, calc_mism, calc_warn = calc_fill(md)
     stages.append(_stage("计算器执行" if calc_rows else "计算器（本次未调用）", t,
                          n=len(calc_rows), failed=len(calc_bad),
                          detail=[{"calc": r["calc"], "value": "%s %s" % (r["value"], r["unit"])}
@@ -2109,10 +2139,11 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
             _fd = _parse_json_loose(_fix_out) or {}
             md2, _n_applied, _missed = apply_tags(md, _fd.get("fixes") or [])
             # 心算行：模型说要用某计算器，就在行尾补 [CALC:name]（参数由它给）
-            md2, rows2, bad2, mism2 = calc_fill(md2)
+            md2, rows2, bad2, mism2, warn2 = calc_fill(md2)
             calc_rows += rows2
             calc_bad += bad2
             calc_mism += mism2
+            calc_warn += warn2
             c2 = cite.check(md2, min_ratio=0.85, executed={r["calc"] for r in calc_rows})
             stages.append(_stage("补标签（只追加，不改正文）", t,
                                  applied=_n_applied, missed=len(_missed),
@@ -2215,7 +2246,7 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
     return {"kind": "doc", "md": md, "model": used, "usage": _u,
             "cite": c.detail(), "kb_gap": not c.ok, "stages": stages, "calls": list(CALLS),
             "calc": {"executed": calc_rows, "failed": calc_bad,
-                     "mismatch": calc_mism},
+                     "mismatch": calc_mism, "sanity": calc_warn},
             "pending": pend, "is_draft": bool(pend), "task_id": task_id,
             "pheromone": _left,
             "web": [{"title": w["title"], "url": w["url"]} for w in ((web or {}).get("results") or [])][:5],
