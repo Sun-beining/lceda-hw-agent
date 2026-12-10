@@ -110,6 +110,48 @@ def _stage(name: str, t0: float, **extra) -> Dict:
 LAST_USAGE: Dict[str, Any] = {}
 CALLS: List[Dict[str, Any]] = []      # 本次请求的完整"干了什么"轨迹
 
+# ★ 2026-12-10：实时思考流。CALLS 只活到请求结束，前端在那之前看不到任何东西，
+#   只能显示一个假转圈。这里按 task_id 留一份"当前正在做的事"，
+#   前端每 800ms 轮询 /api/trace 就能像 WorkBuddy/DSH 那样看到逐步进展。
+LIVE: Dict[str, Dict[str, Any]] = {}
+_LIVE_LOCK = threading.Lock()
+
+
+def trace_start(task_id: str, role: str = "guide") -> None:
+    with _LIVE_LOCK:
+        LIVE[task_id] = {"task_id": task_id, "role": role, "start": time.time(),
+                         "steps": [], "done": False}
+
+
+def trace_add(task_id: str, kind: str, name: str, detail: str = "",
+              ok: bool = True) -> None:
+    """每个工具/模型调用后调用一次 —— 前端立刻能看到这一步。"""
+    if not task_id:
+        return
+    with _LIVE_LOCK:
+        cur = LIVE.setdefault(task_id, {"task_id": task_id, "start": time.time(),
+                                        "steps": [], "done": False})
+        cur["steps"].append({
+            "ts": round(time.time(), 2), "kind": kind, "name": name,
+            "detail": str(detail)[:200], "ok": bool(ok),
+            "ms": int((time.time() - cur["start"]) * 1000),
+        })
+        cur["steps"] = cur["steps"][-60:]
+        # role 由 trace_start 设置；这里不再引用局部未定义变量
+
+
+def trace_done(task_id: str, state: str = "") -> None:
+    with _LIVE_LOCK:
+        cur = LIVE.setdefault(task_id, {"steps": [], "start": time.time()})
+        cur["done"] = True
+        cur["state"] = state
+
+
+def trace_of(task_id: str) -> Dict[str, Any]:
+    with _LIVE_LOCK:
+        cur = LIVE.get(task_id)
+        return dict(cur) if cur else {"task_id": task_id, "steps": [], "done": False}
+
 # ── 常驻监控（优化模型的"眼睛"）─────────────────────────────────
 from collections import deque
 
@@ -625,6 +667,15 @@ def _reset_calls() -> None:
 
 def _add_call(**kw) -> None:
     CALLS.append(kw)
+    # ★ 同步推到实时轨迹：这一步做完，前端下个轮询就能看到
+    c = cur_session()
+    if c["sid"]:
+        detail = kw.get("detail") or kw.get("input_preview") or kw.get("name") or ""
+        if isinstance(detail, (dict, list)):
+            detail = json.dumps(detail, ensure_ascii=False)[:200]
+        trace_add(c["sid"], str(kw.get("kind") or "tool"),
+                  str(kw.get("name") or kw.get("tool") or "步骤"),
+                  str(detail), ok=not bool(kw.get("error")))
 
 
 def _total_usage() -> Dict[str, Any]:
@@ -1008,7 +1059,9 @@ def _rescue_questions(text: str) -> List[Dict]:
                     opts.append(p)
         if len(opts) < 2:
             opts = ["按推荐定", "还没定"]
-        qs.append({"key": "q%d" % len(qs), "q": line[:80],
+        # ★ 字段名必须是 k —— 前端 askHtml 用 s.k 做 radio name，
+        #   写成 key 会让所有题的 name=undefined ⇒ 整组变单选（实测 bug）
+        qs.append({"k": "q%d" % len(qs), "key": "q%d" % len(qs), "q": line[:80],
                    "why": "从模型原文抽出（未输出 JSON）",
                    "impact": "不确认会影响选型与计算",
                    "ref": "模型原文，无标准化引用",
@@ -1954,8 +2007,17 @@ def run_round(task_id: str, message: str, slots: Optional[Dict] = None,
          "round": round_no},
         surface=True, wid=wid)
     set_session(sid, wid, "guide")
-    r = _WF.run(sid, message, slots=slots, model=model,
-                round_no=round_no, mode=mode)
+    trace_start(sid, "guide")
+    trace_add(sid, "input", "收到用户消息", message[:120])
+    try:
+        r = _WF.run(sid, message, slots=slots, model=model,
+                    round_no=round_no, mode=mode)
+        _final_state = (r or {}).get("state") or "done"
+    except Exception:
+        _final_state = "error"
+        raise
+    finally:
+        trace_done(sid, _final_state)
     try:
         r["session"] = {"id": sid, "workspace": wid,
                         "context": session_store.context_size(sid, wid=wid)}
@@ -2890,6 +2952,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"log": client_log_tail(60)})
         elif p == "/api/perms":
             self._json(get_perms())
+        elif p == "/api/trace":
+            # ★ 实时思考流：前端每 800ms 拉一次，看模型"此刻在干什么"
+            q = self.path.split("?", 1)[1] if "?" in self.path else ""
+            tid = ""
+            for kv in q.split("&"):
+                if kv.startswith("task="):
+                    tid = urllib.request.unquote(kv.split("=", 1)[1])
+            self._json(trace_of(tid))
         elif p == "/api/workspaces":
             # 按项目目录隔离的工作空间 + 各自的会话列表（对齐 DSH 的 workspace.json）
             self._json({"workspaces": session_store.list_workspaces()})

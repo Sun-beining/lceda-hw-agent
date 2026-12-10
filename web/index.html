@@ -424,6 +424,20 @@
   .typing i{width:5px;height:5px;border-radius:50%;background:var(--muted);animation:bl 1s infinite}
   .typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
   @keyframes bl{0%,80%,100%{opacity:.25}40%{opacity:1}}
+  /* ★ 实时思考流：像 WorkBuddy/DSH 那样逐条滚出"现在在干什么" */
+  .live-trace{max-height:210px;overflow:auto;padding:2px 4px}
+  .lt-head{display:inline-flex;gap:4px;align-items:center;color:var(--muted);
+           font-size:12.5px;margin-bottom:4px}
+  .lt-head i{width:5px;height:5px;border-radius:50%;background:var(--muted);animation:bl 1s infinite}
+  .lt-head i:nth-child(2){animation-delay:.15s}.lt-head i:nth-child(3){animation-delay:.3s}
+  .lt-head .sec{color:var(--accent-ink);font-variant-numeric:tabular-nums}
+  ul.lt-steps{list-style:none;margin:2px 0 0;padding:0}
+  ul.lt-steps li{font-size:12px;line-height:1.55;padding:2px 0;color:var(--muted);
+                 border-bottom:1px solid var(--border-tertiary)}
+  ul.lt-steps li:last-child{border-bottom:0}
+  ul.lt-steps li b{font-weight:500;color:var(--text-primary)}
+  ul.lt-steps li span{margin-left:6px}
+  ul.lt-steps li em{float:right;font-style:normal;font-size:11px;opacity:.7}
   footer{padding:8px 4px 0;color:var(--muted);font-size:11.5px;display:flex;gap:14px;flex-wrap:wrap}
 </style>
 </head>
@@ -812,21 +826,36 @@ function evaluateSpec(v) {
   return { ok: true, why: "存在性表述（有/没有可判）" };
 }
 
+/* 追问的稳定 key：上游给 k 或 key 都认，再用下标兜底防重名。
+   ★ 渲染和收集必须共用这个函数，否则"渲染用了 key、收集读 k"会静默丢答案。 */
+function askKey(q, i) {
+  return String((q && (q.k || q.key)) || ("q" + i)) + "_" + i;
+}
+function pickedAsk(bubble, q, i) {
+  const el = bubble.querySelector('input[name="' + askKey(q, i) + '"]:checked');
+  return el ? el.value : "";
+}
+
 function askHtml(qs, meta) {
   meta = meta || {};
   const head = meta.dynamic
     ? `<b>${qs.length}</b> 个待确认项 —— <span style="color:var(--muted);font-weight:400">由模型读你的需求后现场生成，不是固定清单</span>`
     : `<b>${qs.length}</b> 个待确认项 <span class="tag">兜底清单（模型不可用）</span>`;
-  const body = qs.map((s, i) => `
-    <div class="q" data-k="${s.k}">
+  // ★ 每题一个唯一 radio 组。上游可能给 k 或 key（救援路径曾漏 k），
+  //   这里统一兜底；用下标保证即使上游把 k 写重也不会串组。
+  const body = qs.map((s, i) => {
+    const key = askKey(s, i);
+    return `
+    <div class="q" data-k="${esc(key)}">
       <div class="q-t">${i + 1}. ${esc(s.q || s.name)}</div>
       ${s.why ? `<div class="q-w">为什么要问：${esc(s.why)}</div>` : ""}
       ${s.impact ? `<div class="q-w">不确认会怎样：${esc(s.impact)}</div>` : ""}
       ${s.ref ? `<div class="q-w">依据：${esc(s.ref)}</div>` : ""}
       <div class="opts">
-        ${(s.opts || []).map(o => `<label class="opt"><input type="radio" name="${s.k}" value="${esc(o)}"><span>${esc(o)}</span></label>`).join("")}
+        ${(s.opts || []).map(o => `<label class="opt"><input type="radio" name="${esc(key)}" value="${esc(o)}"><span>${esc(o)}</span></label>`).join("")}
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
   return `
     <div class="ask">
       <div class="ask-h">${head}</div>
@@ -2176,7 +2205,24 @@ function gateFirstRun(n) {
 })();
 
 /* 切换任务：换对话、换产物（各自独立的 localStorage 分区） */
+/* 切任务的"代次"计数器：异步回调只认最后一次切换。
+   ★ 实测 bug：A→B→A 快速切时，A 那次的历史请求晚回来，把 B 的界面盖掉，
+     用户看到"聊天记录被吞"。没有这个闸门，竞态必然发生。 */
+let TASK_GEN = 0;
+const TASK_DOM = {};          // task_id → 完整对话 DOM 快照（含追问卡与选中状态）
+
 function switchTask(id) {
+  const gen = ++TASK_GEN;
+  // 切走前把当前任务的对话状态冻结下来（包括追问卡的选中）
+  if (CUR_TASK && msgs) {
+    try {
+      TASK_DOM[CUR_TASK] = {
+        html: msgs.innerHTML,
+        scroll: msgs.scrollTop,
+        at: Date.now()
+      };
+    } catch (e) {}
+  }
   CUR_TASK = id || "";
   try { localStorage.setItem("forge_last_task", CUR_TASK); } catch (e) {}
   loadHist();
@@ -2201,9 +2247,30 @@ function switchTask(id) {
   pollPending();          // ★ 切到这个任务就立刻看有没有等你拍板的事，别等 20 秒
   const inp = document.getElementById("input");
   if (inp) inp.focus();
+  // ★ 先同步恢复缓存快照：用户切回来即刻看到原状态，不等网络
+  const snap = TASK_DOM[CUR_TASK];
+  if (snap && snap.html) {
+    msgs.innerHTML = snap.html;
+    msgs.scrollTop = snap.scroll || 0;
+  } else {
+    renderHist();
+  }
   (async () => {
+    // 服务端是聊天记录真相源：快照只是"立刻可见"，随后用服务端历史覆盖到最新。
+    // 但覆盖前先保存追问卡的选中值，覆盖后还原 —— 这样既新又"定得住"。
+    const picks = {};
+    if (snap && snap.html) {
+      msgs.querySelectorAll("input[type=radio]:checked").forEach(
+        el => { picks[el.name] = el.value; });
+    }
     const ok = await renderServerHistory();
-    if (!ok) renderHist();
+    if (gen !== TASK_GEN) return;        // 竞态闸门：旧请求不许碰新界面
+    if (!ok && !(snap && snap.html)) renderHist();
+    // ★ 还原快照里用户已经勾过的追问答案
+    Object.entries(picks).forEach(([name, val]) => {
+      const el = msgs.querySelector('input[name="' + name + '"][value="' + val + '"]');
+      if (el) el.checked = true;
+    });
     // ★ 把没答完的追问卡恢复出来（否则切走再回来只剩纯文本，选不了了）
     restoreAsk();
   })();
@@ -2245,9 +2312,9 @@ function restoreAsk() {
   }
   const collect = () => {
     const picks = {};
-    a.questions.forEach(q => {
-      const p = bubble.querySelector(`input[name="${q.k}"]:checked`);
-      if (p) picks[q.k] = p.value;
+    a.questions.forEach((q, i) => {
+      const v = pickedAsk(bubble, q, i);
+      if (v) picks[askKey(q, i)] = v;
     });
     saveAskPicks(picks);
     return picks;
@@ -2256,7 +2323,9 @@ function restoreAsk() {
   const ok = bubble.querySelector("#askOk");
   if (ok) ok.onclick = async () => {
     const picks = collect();
-    const qa = a.questions.map(q => ({ q: q.q, a: picks[q.k] || "还没定" }));
+    const qa = a.questions.map((q, i) => ({
+      q: q.q, a: picks[askKey(q, i)] || "还没定"
+    }));
     bubble.querySelector(".ask").remove();
     saveAsk(null);
     await discussNext(LAST_REQ || "", Object.assign({}, a.slots || {}, picks),
@@ -2508,6 +2577,42 @@ function ticker(text) {
     const s = el.querySelector(".sec");
     if (s) s.textContent = Math.round((Date.now() - t0) / 1000) + "s";
   }, 500);
+  el.stop = () => clearInterval(iv);
+  return el;
+}
+
+/* ★ 实时思考流（对齐 WorkBuddy / DSH）：不再只显示一个假转圈，
+   每 800ms 拉 /api/trace，把模型"此刻在干什么"一条条摊给用户。 */
+function liveTicker(text, taskId) {
+  const el = document.createElement("div");
+  el.className = "live-trace";
+  el.innerHTML = `<div class="lt-head"><i></i><i></i><i></i> ${esc(text)}
+      <span class="sec">0s</span></div><ul class="lt-steps"></ul>`;
+  const t0 = Date.now();
+  let lastN = -1;
+  const paint = (t) => {
+    const steps = (t.steps || []).slice(-12);
+    if (steps.length === lastN) return;
+    lastN = steps.length;
+    const ul = el.querySelector(".lt-steps");
+    if (!ul) return;
+    ul.innerHTML = steps.map(s => {
+      const bad = s.ok === false ? ' style="color:var(--warn)"' : "";
+      return `<li${bad}><b>${esc(s.name || s.kind || "步骤")}</b>
+        ${s.detail ? `<span>${esc(String(s.detail).slice(0, 100))}</span>` : ""}
+        <em>${s.ms || 0}ms</em></li>`;
+    }).join("");
+    el.scrollTop = el.scrollHeight;
+  };
+  const iv = setInterval(async () => {
+    const sec = el.querySelector(".sec");
+    if (sec) sec.textContent = Math.round((Date.now() - t0) / 1000) + "s";
+    if (!taskId) return;
+    try {
+      const r = await fetch("/api/trace?task=" + encodeURIComponent(taskId));
+      if (r.ok) paint(await r.json());
+    } catch (e) {}
+  }, 800);
   el.stop = () => clearInterval(iv);
   return el;
 }
@@ -2803,9 +2908,9 @@ async function generate(req, opts) {
 
   const t = addMsg("forge", "");
   const bubble = t.querySelector(".bubble");
-  const tk = ticker(_role === "guide"
-    ? "正在思考：检索知识库 → 查复用 → 判断槽位"
-    : `${_roleLabel}正在干活…`);
+  const tk = liveTicker(_role === "guide"
+    ? "正在思考（实时步骤）：检索 → 复用 → 推理 → 计算 → 闸门"
+    : `${_roleLabel}正在干活（实时步骤）…`, CUR_TASK);
   bubble.innerHTML = ""; bubble.appendChild(tk);
   send.disabled = true;
 
@@ -2885,12 +2990,14 @@ async function generate(req, opts) {
           + askHtml(d.questions, { dynamic: d.dynamic });
         bubble.querySelector("#askOk").onclick = async () => {
           const slots = {};
-          d.questions.forEach(q => {
-            const picked = bubble.querySelector('input[name="' + q.k + '"]:checked');
-            if (picked) slots[q.k] = picked.value;
+          d.questions.forEach((q, qi) => {
+            const picked = bubble.querySelector('input[name="' + askKey(q, qi) + '"]:checked');
+            if (picked) slots[askKey(q, qi)] = picked.value;
           });
           bubble.querySelector(".ask").remove();
-          const qa = d.questions.map(q => ({ q: q.q, a: slots[q.k] || "还没定" }));
+          const qa = d.questions.map((q, qi) => ({
+            q: q.q, a: slots[askKey(q, qi)] || "还没定"
+          }));
           await discussNext(req, slots, qa, 2, bubble, mdl);
         };
         bubble.querySelector("#askSkip").onclick = async () => {
@@ -2933,9 +3040,9 @@ async function generate(req, opts) {
     bubble.innerHTML = `<p>需求里有 <b>${missing.length}</b> 个关键参数没提到 —— 先说清这几个，我再出文件。</p>` + askHtml(missing);
     bubble.querySelector("#askOk").onclick = () => {
       const slots = {};
-      missing.forEach(s => {
-        const picked = bubble.querySelector('input[name="' + s.k + '"]:checked');
-        if (picked) slots[s.k] = picked.value;
+      missing.forEach((s, si) => {
+        const picked = bubble.querySelector('input[name="' + askKey(s, si) + '"]:checked');
+        if (picked) slots[askKey(s, si)] = picked.value;
       });
       bubble.querySelector(".ask").remove();
       finish(req, slots);
@@ -2970,11 +3077,11 @@ async function discussNext(req, slots, qa, round, bubble, model) {
     bubble.querySelector("#askOk").onclick = async () => {
       const add = {};
       d.questions.forEach(q => {
-        const picked = bubble.querySelector('input[name="' + q.k + '"]:checked');
-        add[q.k] = picked ? picked.value : "还没定";
+        const picked = bubble.querySelector('input[name="' + askKey(q, qi) + '"]:checked');
+        add[askKey(q, qi)] = picked ? picked.value : "还没定";
       });
       bubble.querySelector(".ask").remove();
-      const nq = qa.concat(d.questions.map(q => ({ q: q.q, a: add[q.k] })));
+      const nq = qa.concat(d.questions.map((q, qi) => ({ q: q.q, a: add[askKey(q, qi)] })));
       await discussNext(req, Object.assign({}, slots, add), nq, round + 1, bubble, model);
     };
     bubble.querySelector("#askSkip").onclick = async () => {
@@ -3026,9 +3133,9 @@ async function apiDiscuss(message, qa, round, model) {
 async function finishApi(req, slots, bubble, model, round) {
   LAST_REQ = req; LAST_SLOTS = slots || {}; LAST_MODEL = model || "";
   round = round || 1;
-  const tk = ticker(round > 1
-    ? `第 ${round} 轮：把刚定下的写进终稿（约 10~30 秒）`
-    : "模型正在写文档（约 10~30 秒），写完会做引用校验");
+  const tk = liveTicker(round > 1
+    ? `第 ${round} 轮：把刚定下的写进终稿（实时步骤）`
+    : "模型正在写文档（实时步骤）：检索 → 出稿 → 计算器 → 引用闸门 → 检查", CUR_TASK);
   bubble.innerHTML = ""; bubble.appendChild(tk);
   try {
     const w = await apiRound(req, slots, model || "", round);
@@ -3053,9 +3160,9 @@ async function finishApi(req, slots, bubble, model, round) {
         + askHtml(d.questions, { dynamic: true });
       bubble.querySelector("#askOk").onclick = async () => {
         const add = {};
-        (d.questions || []).forEach(q => {
-          const picked = bubble.querySelector('input[name="' + q.k + '"]:checked');
-          add[q.k] = picked ? picked.value : "按你的建议定，并标 [我定] + 给依据";
+        (d.questions || []).forEach((q, qi) => {
+          const picked = bubble.querySelector('input[name="' + askKey(q, qi) + '"]:checked');
+          add[askKey(q, qi)] = picked ? picked.value : "按你的建议定，并标 [我定] + 给依据";
         });
         bubble.querySelector(".ask").remove();
         await finishApi(req, Object.assign({}, slots, add), bubble, model, round + 1);

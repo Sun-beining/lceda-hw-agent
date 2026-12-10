@@ -1577,6 +1577,44 @@ ok("原始事件仍保留（不可变）",
 
 print()
 print("=" * 66)
+print("  [34] 实时思考流 / 追问多选 / 切任务定住")
+print("=" * 66)
+
+# ① 实时轨迹：工具调用后立刻可查，且带步骤名
+sv.trace_start("T-LIVE", "guide")
+sv.trace_add("T-LIVE", "llm", "模型·思考", "正在组织追问", ok=True)
+sv.trace_add("T-LIVE", "tool", "检索知识库", "命中 6 条", ok=True)
+_live = sv.trace_of("T-LIVE")
+ok("实时轨迹记录每一步",
+   len(_live.get("steps") or []) == 2
+   and [s["name"] for s in _live["steps"]] == ["模型·思考", "检索知识库"],
+   _live.get("steps"))
+ok("轨迹带相对耗时和完成标志",
+   all("ms" in s for s in _live["steps"]) and _live.get("done") is False)
+sv.trace_done("T-LIVE", "await_user")
+ok("请求结束标记 done",
+   sv.trace_of("T-LIVE").get("done") is True
+   and sv.trace_of("T-LIVE").get("state") == "await_user")
+
+# ② 追问 radio：每题独立 name，且 k/key 都能渲染
+_html = sv._rescue_questions("尺寸是多少？\n供电用 Type-C 吗？\n要不要控阻抗？")
+_js_ok = all(q.get("k") for q in _html)
+ok("救援路径输出 k 字段（前端 radio name 不会全变 undefined）",
+   _js_ok, [q.get("k") for q in _html])
+ok("多题 k 互不相同（不会单选互斥）",
+   len({q.get("k") for q in _html}) == len(_html),
+   [q.get("k") for q in _html])
+_js = open("web/index.html", encoding="utf-8").read()
+ok("前端渲染与收集共用 askKey（不会渲染/收集错位）",
+   "const key = askKey(s, i)" in _js
+   and "pickedAsk(bubble, q, i)" in _js
+   and _js.count("askKey(q, qi)") >= 3,
+   _js.count("askKey(q, qi)"))
+ok("切任务有代次闸门（异步不覆盖新界面）",
+   "TASK_GEN" in _js and "gen !== TASK_GEN" in _js)
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)
