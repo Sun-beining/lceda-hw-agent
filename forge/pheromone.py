@@ -53,6 +53,8 @@ from typing import Any, Dict, List, Optional
 
 from .paths import MEM_ROOT
 ROOT = MEM_ROOT / "pheromone"
+# ★ 独立打回日志：人能直接打开查，检查模型也能随时回看（不随任务板删除而消失）
+REWORK_LOG = MEM_ROOT / "rework_log.jsonl"
 
 ROLES = ("guide", "executor", "checker", "optimizer")
 
@@ -91,8 +93,12 @@ KIND_DOC = {
     "spec": "可执行规格：每个参数都已定值，未定的不许出现（要写进 open_risks）",
     "decision": "决策：谁定的（user/ai）、依据、代价、可否推翻",
     "assumption": "假设：下游可以证伪的命题，附'如果错了会怎样'",
-    "questions": "指导模型的提问草案：**要先经检查模型预审**才发给用户（不是最终答案）",
-    "precheck": "检查模型对提问的预审：数量/重复/选项三项，过不了就退回重问",
+    "questions": "指导模型的提问草案：**要先经检查模型实审**才发给用户（不是最终答案）",
+    "precheck": "检查模型对提问的审查结论（含 LLM 实审 + 规则兜底）",
+    "question_audit": "检查模型对追问的逐条意见：必要性/重复/价值判断越界/依据",
+    "trace": "**行动+思考痕迹**：每个模型干了什么、凭什么、用了哪些记忆 —— 供检查/优化旁听",
+    "observation": "检查/优化模型的旁听报告：读全板痕迹后发现了什么",
+    "rework_log": "**打回留痕**：谁打回、原文、意见、第几次 —— 可被检查模型随时回看",
     "draft": "指导文件草稿：**待检查模型终审**，未通过前不许发布、不许当产物",
     "artifact": "产物：文件路径/网表/几何数据，以及生成它的工具与版本",
     "gate_result": "判据结果：ERC/DRC/重叠/网表一致性，逐项 pass/fail + 证据",
@@ -252,6 +258,50 @@ def leave(task_id: str, from_role: str, kind: str, payload: Dict[str, Any],
     return item
 
 
+def log_rework(task_id: str, from_role: str, target_role: str,
+               original: str, issues: Any, round_no: int = 1,
+               content_kind: str = "doc") -> Dict[str, Any]:
+    """每次打回**双份留痕**：信息素板（模型读）+ 独立日志（人/检查器查）。
+
+    用户要求（2026-12-10）：「保留其它模型每次被打回的内容，放到可以被检查的日志里」。
+    ★ 必须留**原文**，不只留意见 —— 否则检查模型无法判断这次打回是否成立。
+    """
+    item = {
+        "ts": round(time.time(), 2), "task_id": task_id,
+        "from": from_role, "target": target_role,
+        "content_kind": content_kind, "round": round_no,
+        "original": str(original)[:1200],
+        "issues": issues if isinstance(issues, (list, dict)) else str(issues)[:1200],
+    }
+    try:
+        REWORK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with REWORK_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    except Exception:                                       # noqa: BLE001
+        pass
+    return leave(task_id, from_role, "rework_log", item,
+                 summary="第%d次打回%s：%s" % (round_no, content_kind,
+                                              str(issues)[:80]),
+                 confidence=1.0)
+
+
+def rework_history(task_id: str = "") -> List[Dict[str, Any]]:
+    """从独立日志读打回历史（不依赖信息素板，任务归档后仍可查）。"""
+    if not REWORK_LOG.is_file():
+        return []
+    out = []
+    for line in REWORK_LOG.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:                                   # noqa: BLE001
+            continue
+        if not task_id or d.get("task_id") == task_id:
+            out.append(d)
+    return out
+
+
 def _load(task_id: str) -> List[Dict[str, Any]]:
     p = _task_path(task_id)
     if not p.is_file():
@@ -323,13 +373,15 @@ def check_delivery(task_id: str, role: str) -> Dict[str, Any]:
 def digest(task_id: str, for_role: str, limit: int = 8) -> str:
     """把板子上"该这个角色读的"拼成一段 prompt。
 
-    ★ 这是信息素真正起作用的地方：**下游拿到的只有它需要的**，
-      不需要读上游的思考过程，也不需要读别人的报告。
+    ★ 一般角色：只拿它需要的契约字段（省 token、不失真）。
+    ★ 2026-12-10 用户要求：检查/优化模型**时刻旁听**其它模型的行动与思考，
+      所以这两个角色额外拿全板 trace / 打回历史 / 已有旁听报告。
     """
     c = CONTRACTS.get(for_role, {})
     items = board(task_id, for_role=for_role)
     if not items:
         return ""
+    watching = for_role in ("checker", "optimizer")
     lines = ["【信息素板 · 你（%s）需要读的】" % for_role,
              "（这不是聊天记录。每条都是结构化交接，读完就动手，不必回复。）", ""]
     for it in items[-limit:]:
@@ -339,6 +391,33 @@ def digest(task_id: str, for_role: str, limit: int = 8) -> str:
             lines.append("  " + json.dumps(it["payload"], ensure_ascii=False)[:600])
         if it["confidence"] < 0.7:
             lines.append("  ⚠ 可信度低：你必须自己复核，不许直接采信")
+    # ★ 旁听：检查/优化模型读全部行动和思考（不是只看 needs，也不是只看最后 N 条）
+    if watching:
+        traces = [x for x in items if x["kind"] == "trace"]
+        if traces:
+            lines += ["", "【旁听 · 各模型的行动与思考（全量 %d 条）】" % len(traces)]
+            for t in traces:
+                p = t.get("payload") or {}
+                lines.append("· %s｜行动：%s｜思考：%s｜用了哪些记忆：%s" % (
+                    t["from"], str(p.get("action") or "")[:140],
+                    str(p.get("thinking") or "")[:260],
+                    str(p.get("context_used") or "")[:120]))
+        reworks = [x for x in items if x["kind"] == "rework_log"]
+        if reworks:
+            lines += ["", "【打回记录 · 原文+意见（共 %d 条，可回看）】" % len(reworks)]
+            for r in reworks:
+                p = r.get("payload") or {}
+                lines.append("· %s→%s 第%s次%s：原文「%s」｜意见「%s」" % (
+                    r["from"], p.get("target") or "", p.get("round") or "",
+                    p.get("content_kind") or "",
+                    str(p.get("original") or "")[:120],
+                    str(p.get("issues") or "")[:180]))
+        obs = [x for x in items if x["kind"] == "observation"]
+        if obs:
+            lines += ["", "【已有旁听报告（别重复同样的发现）】"]
+            for o in obs[-4:]:
+                lines.append("· %s：%s" % (o["from"],
+                             str((o.get("payload") or {}).get("summary") or "")[:160]))
     # 待用户回答的问题：告诉模型"有东西在等用户"，别重复问
     asks = pending_of(task_id, "ask_user")
     if asks:

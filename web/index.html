@@ -2396,11 +2396,20 @@ function workflowHtml(w) {
       — ${esc(r.headline || "")}
       ${r.waiting_for ? `<span style="color:var(--muted)">（等：${esc(r.waiting_for)}）</span>` : ""}
       ${r.tokens ? `<span style="color:var(--muted)">${r.tokens} tokens${cost}</span>` : ""}
-      ${r.detail ? `<div style="color:var(--muted);font-size:11.5px;margin-top:2px">${esc(r.detail)}</div>` : ""}</li>`;
+      ${r.detail ? `<div style="color:var(--muted);font-size:11.5px;margin-top:2px">${esc(r.detail)}</div>` : ""}
+      ${r.context_used ? `<div style="color:var(--muted);font-size:11.5px;margin-top:2px">记忆校准：${esc(r.context_used)}</div>` : ""}
+      ${r.observed ? `<div style="color:var(--muted);font-size:11.5px;margin-top:2px">旁听（${esc(r.observed.trigger || "")}）：${esc(r.observed.summary || "")}
+        ${(r.observed.findings || []).map(f => `<br>· [${esc(f.severity || "mid")}] ${esc(f.who || "")}：${esc(f.what || "")}`).join("")}</div>` : ""}</li>`;
   }).join("");
+  const nodes = (w.stages || []).map(s =>
+    `<li>${esc(s.stage || "")}${s.ok === false ? ' <b style="color:var(--warn)">未放行</b>' : ""}
+      ${s.summary ? `<span class="rw">${esc(s.summary)}</span>` : ""}
+      ${s.note ? `<span class="rw">${esc(s.note)}</span>` : ""}</li>`).join("");
   return `<details class="think" open><summary>四模型工作流 · 第 ${w.round || 0} 轮
       · ${esc(w.state_label || w.state || "")} · ${w.elapsed_ms || 0}ms</summary>
-      <ul class="stages">${rows}</ul></details>`;
+      <ul class="stages">${rows}</ul>
+      ${nodes ? `<div style="margin-top:6px"><b>本轮节点（旁听 / 实审 / 闸门）：</b><ul class="stages">${nodes}</ul></div>` : ""}
+    </details>`;
 }
 
 function ticker(text) {
@@ -2776,7 +2785,15 @@ async function generate(req, opts) {
              下面 ${d.questions.length} 条是内置兜底清单。<br>原因：${esc(d.llm_error || "未知")}
              <br>你可以直接点"跳过，先出稿"，或换个模型再试。</div>`
           : "";
-        bubble.innerHTML = wf + stagesHtml(d) + warn
+        // ★ 追问也要过检查模型 —— 把审查结论摊开，不让人以为是随手列的
+        const qc = d.check || {};
+        const qcBadge = qc.llm_ok
+          ? `<p class="hint" style="color:var(--accent-ink)">✔ 检查模型已逐条审过这 ${d.questions.length} 个问题</p>`
+          : `<p class="hint" style="color:var(--warn)">⚠ 检查模型未能实审追问，本轮只做了规则预审</p>`;
+        const qcIssues = (qc.issues || []).length
+          ? `<div class="warnbox"><b>检查模型对追问的意见</b><ul>${qc.issues.map(i =>
+              `<li>${esc(i)}</li>`).join("")}</ul></div>` : "";
+        bubble.innerHTML = wf + stagesHtml(d) + warn + qcBadge + qcIssues
           + `<p><b>${d.questions.length}</b> 个参数会改变结论 —— 先定这些。</p>`
           + askHtml(d.questions, { dynamic: d.dynamic });
         bubble.querySelector("#askOk").onclick = async () => {

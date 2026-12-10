@@ -101,6 +101,10 @@ class WorkflowEngine:
                  ask: Optional[Callable] = None,
                  audit: Optional[Callable] = None,
                  optimize: Optional[Callable] = None,
+                 check_questions: Optional[Callable] = None,
+                 observe: Optional[Callable] = None,
+                 context_for: Optional[Callable] = None,
+                 publish_check: Optional[Callable] = None,
                  ph: Any = None, record: Optional[Callable] = None,
                  max_question_retry: int = 1, max_rework: int = 2,
                  now: Optional[Callable] = None):
@@ -108,6 +112,11 @@ class WorkflowEngine:
         self._ask = ask
         self._audit = audit
         self._optimize = optimize
+        # ★ 2026-12-10 新增四个回调：追问实审 / 全程旁听 / 四套记忆校准 / 发布前检查
+        self._check_questions = check_questions
+        self._observe = observe
+        self._context_for = context_for
+        self._publish_check = publish_check
         self.ph = ph or pheromone
         self._record = record
         self.max_question_retry = max_question_retry
@@ -126,18 +135,22 @@ class WorkflowEngine:
                 "note": "" if not missing else
                         "缺 %s —— 上游还没交接完，本阶段不许开工" % "、".join(missing)}
 
-    # ── 检查模型预审提问（确定性规则，不花 token） ─────────────
-    def precheck_questions(self, task_id: str, questions: List[Dict]) -> Dict[str, Any]:
-        """用户原话：「检查模型要挂起等待指导模型即将对用户发起的提问进行检查」。
+    # ── 检查模型审提问（规则兜底 + 检查模型 LLM 实审） ───────────
+    def precheck_questions(self, task_id: str, questions: List[Dict],
+                           message: str = "", model: str = "",
+                           round_no: int = 1) -> Dict[str, Any]:
+        """用户要求（2026-12-10）：「检查模型必须检查所有即将呈现给用户的内容，
+        包括追问内容」。
 
-        预审必须是**可证伪的规则**，不是让另一个模型"看着办"：
-          ① 问题数量 2~20；② 不许空/太短；③ 每个问题必须有选项；
-          ④ 不许重复已经问过的问题（读信息素板，不读聊天记录）。
+        两道闸门：
+          ① 规则先挡明显垃圾（数量/空/重复/无选项）—— 可证伪、省一次调用
+          ② 检查模型**真的读追问全文**再审一遍（必要性/重复/价值判断/依据）
+        ★ LLM 不可用时只留规则结果，但明确标 degraded —— 不假装"审过"。
         """
-        issues: List[str] = []
+        rule_issues: List[str] = []
         qs = questions or []
         if not (2 <= len(qs) <= 20):
-            issues.append("问题数量 %d 不在 2~20 之间" % len(qs))
+            rule_issues.append("问题数量 %d 不在 2~20 之间" % len(qs))
         seen = set()
         for it in self.ph.board(task_id):
             if it["kind"] == "questions":
@@ -149,12 +162,72 @@ class WorkflowEngine:
         for i, q in enumerate(qs, 1):
             text = str((q or {}).get("q") or "").strip()
             if len(text) < 4:
-                issues.append("第 %d 问太短/为空" % i)
+                rule_issues.append("第 %d 问太短/为空" % i)
             if text and _norm(text) in seen:
-                issues.append("第 %d 问重复了已经问过的：%s" % (i, text[:30]))
+                rule_issues.append("第 %d 问重复了已经问过的：%s" % (i, text[:30]))
             if not (q or {}).get("opts"):
-                issues.append("第 %d 问没给选项，用户没法点" % i)
-        return {"ok": not issues, "issues": issues, "checked": len(qs)}
+                rule_issues.append("第 %d 问没给选项，用户没法点" % i)
+
+        issues = list(rule_issues)
+        audit: Dict[str, Any] = {}
+        llm_rep: Dict[str, Any] = {}
+        if self._check_questions:
+            audit = (self._check_questions(
+                task_id, message, qs, model=model, round_no=round_no) or {})
+            if audit.get("ok"):
+                llm_rep = audit.get("report") or {}
+                for i in (llm_rep.get("issues") or []):
+                    what = str(i.get("what") or "").strip()
+                    if what:
+                        issues.append("第%s问：%s" % (i.get("idx", "?"), what[:120]))
+            else:
+                issues.append("检查模型实审不可用（%s）—— 本轮只做了规则预审"
+                              % str(audit.get("error") or "未知")[:60])
+        llm_bad = bool(llm_rep) and llm_rep.get("verdict") == "rework"
+        return {"ok": not rule_issues and not llm_bad,
+                "issues": issues, "checked": len(qs),
+                "rule_bad": bool(rule_issues), "llm_bad": llm_bad,
+                "llm_ok": bool(audit.get("ok")), "llm": llm_rep}
+
+    # ── 四套记忆：人话层说明"这个角色读了什么才动手" ─────────────
+    def _context_note(self, role: str, task_id: str, message: str = "") -> str:
+        if not self._context_for:
+            return "本角色记忆上下文（未接入）"
+        try:
+            ctx = self._context_for(role, task_id, message) or ""
+            return ("已按自己的记忆与信息素校准（%d 字上下文）" % len(ctx)) if ctx \
+                else "本角色记忆为空，无历史可校准"
+        except Exception:                                   # noqa: BLE001
+            return "上下文读取失败（已如实标出）"
+
+    # ── 检查/优化模型：全程旁听（每个关键节点都读全板痕迹） ──────
+    def _observe_both(self, task_id: str, roles: Dict, stages: List,
+                      trigger: str, model: str = "") -> Dict[str, Any]:
+        if not self._observe:
+            return {}
+        out: Dict[str, Any] = {}
+        for role in ("checker", "optimizer"):
+            r = (self._observe(task_id=task_id, role=role,
+                               model=model, trigger=trigger) or {})
+            out[role] = r
+            rep = r.get("report") or {}
+            slot = roles.get(role)
+            if slot is None:
+                continue
+            found = rep.get("findings") or []
+            slot["observed"] = {"trigger": trigger,
+                                "summary": rep.get("summary", ""),
+                                "findings": found}
+            if found:
+                slot["headline"] += " · 旁听发现 %d 条" % len(found)
+            u = r.get("usage") or {}
+            slot["tokens"] = (slot.get("tokens") or 0) + (u.get("total_tokens") or 0)
+            if u.get("cost_cny") is not None:
+                slot["cost"] = (slot.get("cost") or 0) + (u.get("cost_cny") or 0)
+            stages.append({"stage": "%s 旁听（%s）" % (role, trigger),
+                           "ok": bool(r.get("ok")), "ms": r.get("elapsed_ms") or 0,
+                           "summary": str(rep.get("summary") or "")[:120]})
+        return out
 
     # ── 优化模型监控信号（确定性；有信号才调用 LLM） ────────────
     def signals(self, guide: Optional[Dict], audit: Optional[Dict],
@@ -215,9 +288,16 @@ class WorkflowEngine:
                 "watching", "收到需求，开始监控",
                 "盯工具缺口、引用失败、量级告警、打回和追问轮次；有信号就主动提优化"),
         }
+        # ★ 四个模型各自读**自己那本记忆**校准当前工作（人话层可见）
+        for _r in ROLES:
+            roles[_r]["context_used"] = self._context_note(_r, task_id, message)
 
         def finish(state: str, reply: Dict[str, Any], **extra) -> Dict[str, Any]:
             total = int((self.now() - t0) * 1000)
+            # 中途角色声明可能被覆盖（如 guide 被打回），这里兜底补回记忆校准说明
+            for _r in ROLES:
+                if _r in roles and "context_used" not in roles[_r]:
+                    roles[_r]["context_used"] = self._context_note(_r, task_id, message)
             out: Dict[str, Any] = {
                 "kind": "workflow", "workflow": True, "task_id": task_id,
                 "round": round_no, "mode": mode, "state": state,
@@ -247,7 +327,8 @@ class WorkflowEngine:
             roles["executor"] = _role(
                 "blocked" if not gate["ok"] else "waiting",
                 "已收到 spec，但 EDA 工具链还没接入",
-                "这是当前真实短板 —— 不假装画了板。闸门：%s" % gate["note"],
+                "这是当前真实短板 —— 不假装画了板。闸门：%s。记忆校准：%s" %
+                (gate["note"], self._context_note("executor", task_id, message)),
                 waiting_for="EDA 接口", gate=gate)
             roles["checker"] = _role("waiting", "等执行模型产出再审",
                                      "没有产物时不许审出『0 意见 = 通过』",
@@ -326,7 +407,8 @@ class WorkflowEngine:
                 return finish("blocked", {"kind": "error",
                                           "summary": gate["note"]})
 
-            pre = self.precheck_questions(task_id, qs)
+            pre = self.precheck_questions(task_id, qs, message=message,
+                                          model=model, round_no=round_no)
             self.ph.leave(
                 task_id, "checker", "precheck",
                 {"ok": pre["ok"], "issues": pre["issues"], "checked": pre["checked"],
@@ -353,7 +435,9 @@ class WorkflowEngine:
                          "reasked": True},
                         summary="指导模型按检查意见重问 %d 条" % len(retry_qs),
                         confidence=0.85)
-                    pre2 = self.precheck_questions(task_id, retry_qs)
+                    pre2 = self.precheck_questions(
+                        task_id, retry_qs, message=message,
+                        model=model, round_no=round_no)
                     self.ph.leave(
                         task_id, "checker", "precheck",
                         {"ok": pre2["ok"], "issues": pre2["issues"], "for": gq2["id"]},
@@ -365,6 +449,8 @@ class WorkflowEngine:
                         "通过" if pre2["ok"] else "仍有问题（已如实标出）")
                     roles["guide"]["headline"] = "问了 %d 个问题（按检查意见重问了一轮）" % len(qs)
 
+            # ★ 追问即将发给用户：检查/优化在这一刻也旁听一遍
+            self._observe_both(task_id, roles, stages, "指导模型提问", model)
             self._optimizer_round(task_id, roles, cards, stages,
                                   guide_res, None, round_no, model)
             # 透传 guide 返回的全部展示字段（前端的追问卡片/执行过程靠它们），
@@ -431,6 +517,7 @@ class WorkflowEngine:
                     "产物已登记（%s），下一步要真的画图/布线才算执行" % art["id"],
                     waiting_for="EDA 接口")
                 stages.append({"stage": "检查通过 → 发布并登记产物", "ok": True, "ms": 0})
+                self._observe_both(task_id, roles, stages, "指导模型出稿", model)
                 self._optimizer_round(task_id, roles, cards, stages,
                                       guide_res, audit_res, round_no, model)
                 reply = dict(guide_res)
@@ -465,6 +552,13 @@ class WorkflowEngine:
                                    waiting_for="consult 批准")
             stages.append({"stage": "终审不通过 → 申请沟通并打回", "ok": False,
                            "ms": 0, "card": con["id"]})
+            # ★ 打回原文+意见双份留痕（信息素 + 独立日志），检查模型随时能回看
+            try:
+                self.ph.log_rework(task_id, "checker", "guide", md[:1200],
+                                   issues, round_no=round_no, content_kind="doc")
+            except Exception:                               # noqa: BLE001
+                pass
+            self._observe_both(task_id, roles, stages, "检查打回", model)
             self._optimizer_round(task_id, roles, cards, stages,
                                   guide_res, audit_res, round_no, model)
             # 草稿不发布：只给意见摘要，正文留在 draft 信息素里
@@ -489,10 +583,18 @@ class WorkflowEngine:
                          audit: Optional[Dict], round_no: int, model: str) -> None:
         sig = self.signals(guide, audit, round_no)
         if not sig:
+            _prev_watch = dict(roles.get("optimizer") or {})
             roles["optimizer"] = _role(
                 "watching", "本轮没发现异常，继续监控",
                 "检查了引用、计算器、量级、知识库、打回和轮次六路信号，均无告警",
                 waiting_for="异常信号")
+            # ★ 无信号也要保住刚才的旁听记录（端到端实测踩到两次覆盖）
+            for _k in ("observed", "context_used"):
+                if _prev_watch.get(_k):
+                    roles["optimizer"][_k] = _prev_watch[_k]
+            roles["optimizer"]["tokens"] = _prev_watch.get("tokens") or 0
+            if _prev_watch.get("cost") is not None:
+                roles["optimizer"]["cost"] = _prev_watch["cost"]
             stages.append({"stage": "优化模型监控（无信号，未花 token）", "ok": True,
                            "ms": 0, "signals": 0})
             return
@@ -502,11 +604,21 @@ class WorkflowEngine:
         rep = res.get("report") or {}
         sug = rep.get("suggestions") or []
         u = res.get("usage") or {}
+        _prev_opt = dict(roles.get("optimizer") or {})
         roles["optimizer"] = _role(
             "done" if res.get("ok") else "blocked",
             "发现 %d 个信号，提了 %d 条优化建议" % (len(sig), len(sug)),
             "；".join(x["why"] for x in sig[:3]),
             ms=res.get("elapsed_ms") or 0, usage=u)
+        # ★ 主职责声明不许把刚才的旁听记录和 token 冲掉（端到端实测踩到）
+        for _k in ("observed", "context_used"):
+            if _prev_opt.get(_k):
+                roles["optimizer"][_k] = _prev_opt[_k]
+        roles["optimizer"]["tokens"] = ((_prev_opt.get("tokens") or 0)
+                                         + (u.get("total_tokens") or 0))
+        if _prev_opt.get("cost") is not None:
+            roles["optimizer"]["cost"] = ((_prev_opt.get("cost") or 0)
+                                          + (u.get("cost_cny") or 0))
         stages.append({"stage": "优化模型启动（有信号）", "ok": bool(res.get("ok")),
                        "ms": res.get("elapsed_ms") or 0,
                        "signals": [x["kind"] for x in sig]})
@@ -516,24 +628,36 @@ class WorkflowEngine:
                if x.get("from") == "optimizer" and not x.get("resolved")]
         if sug and not dup:
             top = sug[0]
-            card = self.ph.ask_user(
-                task_id, "optimizer",
-                "发现 %d 个可优化点，最要紧的是：%s。要不要现在处理？" %
-                (len(sug), str(top.get("target") or top.get("why") or "")[:100]),
-                options=["按建议改（我会列改动和验证判据）",
-                         "先记下来，这次不管",
-                         "让检查模型也评一下"],
-                why="信号：" + "；".join(x["why"] for x in sig[:3]))
-            cards.append({"kind": "ask_user", "id": card["id"], "from": "optimizer",
-                          "question": str(top.get("target") or top.get("why") or "")[:200],
-                          "options": ["按建议改", "先记下来", "让检查模型评一下"],
-                          "why": "；".join(x["why"] for x in sig[:2])})
-            stages.append({"stage": "主动向用户提优化请求", "ok": True, "ms": 0,
-                           "card": card["id"]})
+            question = ("发现 %d 个可优化点，最要紧的是：%s。要不要现在处理？" %
+                        (len(sug), str(top.get("target") or top.get("why") or "")[:100]))
+            # ★ 优化请求卡也是"即将呈现给用户的内容" —— 先过检查模型再弹
+            checked: Dict[str, Any] = {"verdict": "pass"}
+            if self._publish_check:
+                checked = (self._publish_check(task_id, "optimizer_advice",
+                                               question, model=model) or {})
+            if checked.get("verdict") == "pass":
+                card = self.ph.ask_user(
+                    task_id, "optimizer", question,
+                    options=["按建议改（我会列改动和验证判据）",
+                             "先记下来，这次不管",
+                             "让检查模型也评一下"],
+                    why="信号：" + "；".join(x["why"] for x in sig[:3]))
+                cards.append({"kind": "ask_user", "id": card["id"], "from": "optimizer",
+                              "question": str(top.get("target") or top.get("why") or "")[:200],
+                              "options": ["按建议改", "先记下来", "让检查模型评一下"],
+                              "why": "；".join(x["why"] for x in sig[:2])})
+                stages.append({"stage": "主动向用户提优化请求（检查已放行）",
+                               "ok": True, "ms": 0, "card": card["id"]})
+            else:
+                stages.append({"stage": "优化卡被检查模型拦下", "ok": False,
+                               "ms": 0, "note": str(checked.get("summary") or "")[:120]})
+                if "checker" in roles:
+                    roles["checker"]["headline"] += " · 拦下一张优化卡"
 
     # ── 闲聊：四模型同样收到，但按职责都不动手 ────────────────
     def chat(self, task_id: str, reply: str, intent: str = "chat",
-             model: str = "", usage: Optional[Dict] = None) -> Dict[str, Any]:
+             model: str = "", usage: Optional[Dict] = None,
+             publish: Optional[Dict] = None) -> Dict[str, Any]:
         """用户随便说一句时，也要看得出"这是装着四个模型的 agent 在回话"。"""
         roles = {
             "guide": _role("done", "判为%s，直接回话" % intent,
@@ -553,6 +677,7 @@ class WorkflowEngine:
             "round": 0, "mode": "chat", "state": "chat", "state_label": "闲聊",
             "roles": roles,
             "reply": {"kind": "reply", "reply": reply, "intent": intent},
+            "publish_check": publish or {"verdict": "pass", "skipped": True},
             "cards": [], "stages": [], "elapsed_ms": 0,
             "pheromone": self.ph.stats(task_id),
         }

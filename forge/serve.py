@@ -1208,10 +1208,10 @@ def audit(md: str, message: str, model: str = "", cross: bool = True,
     _reset_calls()
     t0 = time.time()
     user = ("用户需求：%s\n\n待审文件（markdown）：\n%s" % (message, md[:9000]))
-    if task_id:
-        _ph = pheromone.digest(task_id, "checker")
-        if _ph:
-            user += "\n\n" + _ph
+    # ★ 用 checker **自己那本记忆** + 全板痕迹校准（不是共用一份上下文）
+    _ctx = context_for("checker", task_id, message)
+    if _ctx:
+        user += "\n\n" + _ctx
     out, used, err = _llm(AUDIT_SYSTEM, user, timeout=300, model=model,
                           thinking=True, max_tokens=8192)
     if err and ("EMPTY_CONTENT" in (err or "") or "TRUNCATED" in (err or "")):
@@ -1324,10 +1324,10 @@ def optimize(window: int = 12, model: str = "", task_id: str = "") -> Dict:
     }
     user = ("最近的运行数据（JSON）：\n%s\n\n请给出优化建议。" %
             json.dumps(data, ensure_ascii=False, indent=1))
-    if task_id:
-        _ph = pheromone.digest(task_id, "optimizer")
-        if _ph:
-            user += "\n\n" + _ph
+    # ★ 用 optimizer **自己那本记忆** + 全板痕迹校准
+    _ctx = context_for("optimizer", task_id)
+    if _ctx:
+        user += "\n\n" + _ctx
     out, used, err = _llm(OPT_SYSTEM, user, timeout=300, model=model,
                           thinking=True, max_tokens=8192)
     if err and ("EMPTY_CONTENT" in (err or "") or "TRUNCATED" in (err or "")):
@@ -1477,6 +1477,235 @@ def cycle(message: str, slots: Dict[str, str], model: str = "",
 
 
 # ═══════════════════════════════════════════════════════════════
+# 检查/优化模型：全程旁听 + 全内容审查 + 四套记忆校准
+#   用户要求（2026-12-10）：
+#   「检查模型和优化模型必须时刻读其它模型的行动和思考」
+#   「检查模型必须检查所有即将呈现给用户的内容，包括追问内容」
+#   「保留其它模型每次被打回的内容，放到可以被检查的日志里」
+#   「四个模型按照记忆和使用的上下文校准当前的工作，四套各自的记忆和上下文」
+# ═══════════════════════════════════════════════════════════════
+
+def context_for(role: str, task_id: str = "", query: str = "") -> str:
+    """模型开工前的**自我校准**：自己的那本记忆 + 信息素上下文 + 打回历史。
+
+    ★ 四本记忆存在 memory.ROLES，这里按角色只取自己的那一本 —— 记忆也要讲权限。
+    """
+    parts = []
+    mem = memory.context(role, query, limit=6)
+    if mem:
+        parts.append(mem)
+    if task_id:
+        ph = pheromone.digest(task_id, role)
+        if ph:
+            parts.append(ph)
+        if role in ("checker", "optimizer"):
+            hist = pheromone.rework_history(task_id)
+            if hist:
+                lines = ["【独立打回日志 · 共 %d 条（每次被退回的原文+意见）】" % len(hist)]
+                for h in hist[-6:]:
+                    lines.append("- 第%s次 %s→%s（%s）：原文「%s」｜意见「%s」" % (
+                        h.get("round", "?"), h.get("from", "?"),
+                        h.get("target", "?"), h.get("content_kind", ""),
+                        str(h.get("original") or "")[:100],
+                        str(h.get("issues") or "")[:120]))
+                parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def leave_trace(task_id: str, role: str, action: str, thinking: str = "",
+                context_used: str = "") -> Dict[str, Any]:
+    """每个模型动作后留一条"行动+思考"痕迹 —— 检查/优化旁听的原料。"""
+    if not task_id:
+        return {}
+    try:
+        return pheromone.leave(
+            task_id, role, "trace",
+            {"action": str(action)[:300], "thinking": str(thinking)[:600],
+             "context_used": str(context_used)[:200]},
+            summary="%s：%s" % (role, str(action)[:80]), confidence=0.9)
+    except Exception:                                       # noqa: BLE001
+        return {}
+
+
+QUESTION_AUDIT_SYSTEM = """你是「检查模型」，负责在**用户看到之前**审查指导模型准备的追问。
+""" + HOUSE_RULES + """
+审查四类问题：
+1. 必要吗：不问就会做错吗？还是为了问而问？
+2. 重复吗：和之前已经问过的重复吗？（给你看历史）
+3. 越界吗：把该人做的价值判断包装成技术问题了吗？或者反过来，AI 替人拍了板？
+4. 有依据吗：为什么问这个，会影响什么，说清楚了吗？
+
+只输出 JSON：
+{"verdict":"pass|rework","summary":"一句话结论",
+ "issues":[{"idx":1,"what":"第几条问有什么问题","fix":"怎么改"}]}
+没有意见就输出 {"verdict":"pass","summary":"...","issues":[]}。"""
+
+
+def audit_questions(task_id: str, message: str, questions: List[Dict],
+                    model: str = "", round_no: int = 1) -> Dict[str, Any]:
+    """检查模型**真的读**追问内容并审查 —— 不是数量/重复的规则凑数。"""
+    if not model:
+        model = pick_role_models().get("checker", "")
+    _reset_calls()
+    t0 = time.time()
+    qs = list(questions or [])
+    if not qs:
+        return {"ok": False, "error": "EMPTY_QUESTIONS：没有可审的追问",
+                "report": {"verdict": "rework", "issues": []}}
+    lines = ["用户需求：%s" % message[:600], "", "准备发给用户的追问："]
+    for i, q in enumerate(qs[:20], 1):
+        lines.append("%d. %s｜为什么问：%s｜影响：%s｜选项：%s" % (
+            i, q.get("q", ""), q.get("why", ""), q.get("impact", ""),
+            "、".join(str(o) for o in (q.get("opts") or []))[:120]))
+    ctx = context_for("checker", task_id, message)
+    if ctx:
+        lines += ["", ctx]
+    out, used, err = _llm(QUESTION_AUDIT_SYSTEM, "\n".join(lines),
+                          timeout=240, model=model, thinking=True, max_tokens=4096)
+    if err and ("TRUNCATED" in err or "EMPTY_CONTENT" in err):
+        out, used, err = _llm(QUESTION_AUDIT_SYSTEM, "\n".join(lines),
+                              timeout=180, model=model, thinking=False, max_tokens=4096)
+    if err:
+        return {"ok": False, "error": err, "model": model,
+                "calls": list(CALLS), "usage": _total_usage(),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+    d = _parse_json_loose(out) or {}
+    issues = [{"idx": int(i.get("idx") or 0),
+               "what": str(i.get("what") or "")[:300],
+               "fix": str(i.get("fix") or "")[:300]}
+              for i in (d.get("issues") or [])[:12] if isinstance(i, dict)]
+    rep = {"verdict": str(d.get("verdict") or ("rework" if issues else "pass")),
+           "summary": str(d.get("summary") or "")[:300], "issues": issues}
+    if rep["verdict"] == "rework":
+        # ★ 双份留痕：原文 + 意见，能被检查模型回看（不是只留一句"打回了"）
+        try:
+            pheromone.log_rework(task_id, "checker", "guide",
+                                 json.dumps(qs, ensure_ascii=False), issues,
+                                 round_no=round_no, content_kind="questions")
+        except Exception:                                   # noqa: BLE001
+            pass
+    try:
+        pheromone.leave(task_id, "checker", "question_audit",
+                        {"verdict": rep["verdict"], "issues": issues,
+                         "n_questions": len(qs), "round": round_no},
+                        summary="追问审查：%s，意见 %d 条" % (rep["verdict"], len(issues)),
+                        confidence=0.9)
+        memory.append("checker", "audit", "审查追问",
+                      "%s：%d 条意见 %s" % (rep["verdict"], len(issues), rep["summary"][:100]),
+                      tags=["questions"], task_id=task_id)
+    except Exception:                                       # noqa: BLE001
+        pass
+    _u = _total_usage()
+    _record("audit_questions", int((time.time() - t0) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
+            model=used, task_id=task_id, role="checker",
+            headline="追问审查 %s · 意见 %d 条" % (rep["verdict"], len(issues)))
+    return {"ok": True, "report": rep, "model": used, "usage": _u,
+            "calls": list(CALLS), "task_id": task_id,
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+OBSERVE_SYSTEM = """你是「%s模型」，正在**旁听**这个 agent 里其它模型的工作。
+你会拿到：全板行动+思考痕迹、打回历史、你自己的记忆。
+
+你的任务不是安慰，是找出：
+1. 前后矛盾：哪个模型的动作和它自己之前的结论打架
+2. 没依据：哪个结论没有出处/没有计算
+3. 没解决：哪个被打回过的问题又原样出现了
+4. 风险：即将给用户看的内容里有什么会误导人
+5. （优化模型专属）可以固化成工具/知识/判据的改进点
+
+只输出 JSON：
+{"summary":"一句话，必须点到具体的模型/痕迹","findings":[{"who":"哪个模型","what":"发现什么","severity":"high|mid|low"}]}
+没有发现就输出 {"summary":"本轮无异常","findings":[]}。"""
+
+
+def observe(task_id: str, role: str, model: str = "", trigger: str = "") -> Dict[str, Any]:
+    """检查/优化模型**时刻旁听**：每个关键节点都读全板痕迹 + 自己的记忆。"""
+    if role not in ("checker", "optimizer"):
+        return {"ok": False, "error": "只有 checker/optimizer 能旁听"}
+    if not (task_id or ""):
+        return {"ok": False, "error": "没有任务板，无法旁听"}
+    if not model:
+        model = pick_role_models().get(role, "")
+    _reset_calls()
+    t0 = time.time()
+    ctx = context_for(role, task_id)
+    user = "触发点：%s\n\n%s\n\n请给出旁听报告。" % (trigger or "例行旁听", ctx)
+    out, used, err = _llm(OBSERVE_SYSTEM % role, user, timeout=240,
+                          model=model, thinking=True, max_tokens=4096)
+    if err:
+        return {"ok": False, "error": err, "role": role, "model": model,
+                "usage": _total_usage(), "elapsed_ms": int((time.time() - t0) * 1000)}
+    d = _parse_json_loose(out) or {}
+    rep = {"summary": str(d.get("summary") or "")[:300],
+           "findings": [{"who": str(f.get("who") or "")[:60],
+                         "what": str(f.get("what") or "")[:240],
+                         "severity": str(f.get("severity") or "mid")}
+                        for f in (d.get("findings") or [])[:8] if isinstance(f, dict)]}
+    try:
+        pheromone.leave(task_id, role, "observation", rep,
+                        summary="%s 旁听：%s" % (role, rep["summary"][:80]),
+                        confidence=0.8)
+        memory.append(role, "observation", "旁听报告",
+                      "%s｜%s" % (trigger[:40], rep["summary"][:200]),
+                      tags=[f["severity"] for f in rep["findings"]][:4],
+                      task_id=task_id)
+    except Exception:                                       # noqa: BLE001
+        pass
+    _u = _total_usage()
+    _record("observe", int((time.time() - t0) * 1000), True,
+            _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
+            model=used, task_id=task_id, role=role,
+            headline="旁听（%s）：%s，发现 %d 条" % (
+                trigger[:20], rep["summary"][:60], len(rep["findings"])))
+    return {"ok": True, "report": rep, "role": role, "model": used,
+            "usage": _u, "task_id": task_id,
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+PUBLISH_CHECK_SYSTEM = """你是「检查模型」。下面这段内容**马上要显示给用户**。
+审查三件事：会不会误导？有没有没依据的断言？有没有把该给的建议省掉？
+只输出 JSON：{"verdict":"pass|rework","summary":"...","issues":[{"what":"...","fix":"..."}]}"""
+
+
+def publish_check(task_id: str, content_kind: str, content: str,
+                  model: str = "") -> Dict[str, Any]:
+    """所有"即将呈现给用户"的非文档内容（优化卡/闲聊等）也要过检查闸门。"""
+    if not model:
+        model = pick_role_models().get("checker", "")
+    _reset_calls()
+    t0 = time.time()
+    lines = ["内容类型：%s" % content_kind, "",
+             "即将显示给用户的内容：", str(content)[:4000]]
+    ctx = context_for("checker", task_id)
+    if ctx:
+        lines += ["", ctx]
+    out, used, err = _llm(PUBLISH_CHECK_SYSTEM, "\n".join(lines),
+                          timeout=180, model=model, thinking=False, max_tokens=2048)
+    if err:
+        # ★ 检查模型自身不可用 → 不许冒充通过
+        return {"ok": False, "verdict": "rework", "error": err,
+                "summary": "检查模型不可用，内容未放行", "issues": []}
+    d = _parse_json_loose(out) or {}
+    issues = [{"what": str(i.get("what") or "")[:240],
+               "fix": str(i.get("fix") or "")[:240]}
+              for i in (d.get("issues") or [])[:6] if isinstance(i, dict)]
+    verdict = str(d.get("verdict") or ("rework" if issues else "pass"))
+    if verdict == "rework":
+        try:
+            pheromone.log_rework(task_id, "checker", "system",
+                                 str(content)[:1200], issues,
+                                 round_no=1, content_kind=content_kind)
+        except Exception:                                   # noqa: BLE001
+            pass
+    return {"ok": True, "verdict": verdict,
+            "summary": str(d.get("summary") or "")[:200], "issues": issues,
+            "model": used, "usage": _total_usage(),
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+# ═══════════════════════════════════════════════════════════════
 # 四模型自动工作流 —— 一次前端请求 = 四模型各按职责走一圈
 #   ★ 与 cycle() 的区别：cycle 是固定顺序流水线（前端没在用）；
 #     run_round 是状态机，决定谁开工、谁挂起、谁主动提请求，
@@ -1490,6 +1719,15 @@ _WF = workflow.WorkflowEngine(
         audit(md, message, task_id=task_id, **kw),
     optimize=lambda task_id="", model="", **kw:
         optimize(model=model, task_id=task_id),
+    # ★ 追问实审 / 全程旁听 / 四套记忆校准 / 发布前检查
+    check_questions=lambda task_id, message, questions, model="", round_no=1:
+        audit_questions(task_id, message, questions, model=model, round_no=round_no),
+    observe=lambda task_id, role, model="", trigger="":
+        observe(task_id, role, model=model, trigger=trigger),
+    context_for=lambda role, task_id="", query="":
+        context_for(role, task_id, query),
+    publish_check=lambda task_id, content_kind, content, model="":
+        publish_check(task_id, content_kind, content, model=model),
     ph=pheromone,
     record=_record,
 )
@@ -2628,9 +2866,17 @@ class Handler(BaseHTTPRequestHandler):
                     _ri = route_intent(msg, has_task=bool(body.get("task")),
                                        awaiting=bool(body.get("awaiting")), model=mdl)
                     if _ri["intent"] in ("chat", "meta", "unclear"):
-                        self._json(_WF.chat(_tid, _ri["reply"], intent=_ri["intent"],
+                        # ★ 闲聊回复也是"即将呈现给用户的内容" —— 同样过检查模型
+                        _pc = publish_check(_tid, "chat_reply", _ri["reply"])
+                        if _pc.get("ok") is False and _pc.get("error"):
+                            _safe = _ri["reply"]          # 检查器不可用：放行但标 degraded
+                            _pc["degraded"] = True
+                        else:
+                            _safe = (_ri["reply"] if _pc.get("verdict") == "pass"
+                                     else "我先把这句过一遍检查再回你 —— 稍等。")
+                        self._json(_WF.chat(_tid, _safe, intent=_ri["intent"],
                                             model=_ri.get("model") or "",
-                                            usage=_ri.get("usage")))
+                                            usage=_ri.get("usage"), publish=_pc))
                         return
                 self._json(run_round(
                     _tid, msg, slots=body.get("slots") or {}, model=mdl,

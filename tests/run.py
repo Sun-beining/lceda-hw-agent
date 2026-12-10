@@ -1199,6 +1199,205 @@ ok("执行模型如实说 EDA 未接入（不假装画板）",
 
 print()
 print("=" * 66)
+print("  [31] 全程旁听 · 追问实审 · 打回日志 · 记忆校准")
+print("=" * 66)
+
+# FakePh 补 log_rework（真实实现是双份留痕，这里只验信息素那份）
+def _fake_log_rework(self, tid, role, target, original, issues,
+                     round_no=1, content_kind="doc"):
+    return self.leave(tid, role, "rework_log",
+                      {"original": str(original)[:1200], "issues": issues,
+                       "target": target, "round": round_no,
+                       "content_kind": content_kind},
+                      summary="打回 %s" % content_kind)
+
+
+FakePh.log_rework = _fake_log_rework
+
+_p40 = FakePh()
+_obs40 = []
+
+
+def _observe40(task_id="", role="", model="", trigger=""):
+    _obs40.append((role, trigger))
+    return {"ok": True, "report": {"summary": "旁听：没发现矛盾", "findings": []},
+            "usage": {"total_tokens": 10, "cost_cny": 0.001}, "elapsed_ms": 2}
+
+
+def _context40(role, task_id="", query=""):
+    return "【%s 的记忆】本角色历史上下文" % role
+
+
+_wf40 = WorkflowEngine(clarify=_clarify30, ask=_never, audit=_never,
+                       observe=_observe40, context_for=_context40, ph=_p40)
+_r40 = _wf40.run("T40", "做LED屏")
+ok("追问发用户前，检查/优化各旁听一次",
+   ("checker", "指导模型提问") in _obs40
+   and ("optimizer", "指导模型提问") in _obs40, _obs40)
+ok("四个模型都带自己的记忆校准说明",
+   all("记忆" in (r.get("context_used") or "") for r in _r40["roles"].values()),
+   {k: v.get("context_used") for k, v in _r40["roles"].items()})
+ok("旁听花的 token 计入角色声明",
+   (_r40["roles"]["checker"]["tokens"] or 0) >= 10,
+   _r40["roles"]["checker"]["tokens"])
+ok("无信号时优化模型的旁听记录也保住",
+   bool(_r40["roles"]["optimizer"].get("observed")),
+   _r40["roles"]["optimizer"])
+
+# 追问必须被检查模型**真的读**，不是只数数量
+_checked_q = []
+_p41 = FakePh()
+
+
+def _checkq41(task_id, message, questions, model="", round_no=1):
+    _checked_q.append((task_id, len(questions)))
+    issues = [{"idx": 1, "what": "这一问越界，该由人定", "fix": "删掉"}]
+    if task_id:
+        _p41.leave(task_id, "checker", "question_audit",
+                   {"verdict": "rework", "issues": issues,
+                    "n_questions": len(questions)},
+                   summary="追问审查：rework")
+    return {"ok": True, "report": {"verdict": "rework", "issues": issues}}
+
+
+_wf41 = WorkflowEngine(clarify=_clarify30, ask=_never, audit=_never,
+                       check_questions=_checkq41, ph=_p41)
+_r41 = _wf41.run("T41", "做板")
+ok("追问全文真的交给检查模型读了（重问会再审一次）",
+   len(_checked_q) >= 1 and _checked_q[0][1] == 2, _checked_q)
+ok("检查意见进入追问审查结果",
+   any("越界" in i for i in _r41["reply"]["check"]["issues"]),
+   _r41["reply"]["check"]["issues"])
+ok("检查模型留下 question_audit 痕迹",
+   bool(_p41.board("T41", "question_audit")))
+
+# 打回日志：原文 + 意见都要留，且能回看
+_p42 = FakePh()
+
+
+def _ask42(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p42.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "不该发布的草稿", "usage": {},
+            "pheromone": {"spec": sp["id"]}, "cite": {"ok": True}, "calc": {}}
+
+
+_obs42 = []
+
+
+def _observe42(task_id="", role="", model="", trigger=""):
+    _obs42.append(trigger)
+    return {"ok": True, "report": {"summary": "旁听打回", "findings": []}}
+
+
+_wf42 = WorkflowEngine(ask=_ask42, audit=_audit_rework, optimize=_optimize30,
+                       observe=_observe42, ph=_p42)
+_r42 = _wf42.run("T42", "做板", slots={"a": "b"})
+_rw42 = _p42.board("T42", "rework_log")
+ok("打回留下 rework_log 痕迹", bool(_rw42))
+ok("打回日志含**被打回的原文**",
+   bool(_rw42) and "不该发布的草稿" in str(_rw42[0]["payload"]["original"]),
+   _rw42[:1])
+ok("打回日志含检查意见（可被回看）",
+   bool(_rw42) and "TVS" in str(_rw42[0]["payload"]["issues"]))
+ok("打回节点也触发检查/优化旁听", _obs42.count("检查打回") == 2, _obs42)
+
+# 独立打回日志（人能直接打开查，不随任务板删除而消失）
+import tempfile as _tf5
+_oldrl = ph.REWORK_LOG
+_tmp5 = _pl4.Path(_tf5.mkdtemp()) / "rw.jsonl"
+ph.REWORK_LOG = _tmp5
+try:
+    ph.log_rework("T44", "checker", "guide", "原文内容",
+                  [{"what": "意见内容"}], round_no=2, content_kind="questions")
+    _hist44 = ph.rework_history("T44")
+    ok("独立打回日志落盘且可读",
+       len(_hist44) == 1 and _hist44[0]["original"] == "原文内容", _hist44)
+    ok("打回日志按任务隔离", not ph.rework_history("OTHER"))
+finally:
+    ph.REWORK_LOG = _oldrl
+
+# 优化卡也是"给用户看的内容" —— 检查不通过就不弹
+_p43 = FakePh()
+_pc43 = []
+
+
+def _publish43(task_id, kind, content, model=""):
+    _pc43.append(kind)
+    return {"ok": True, "verdict": "rework", "summary": "没给验证判据"}
+
+
+def _ask43(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p43.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "x", "cite": {"ok": False},
+            "calc": {"failed": [{"calc": "unknown"}]},
+            "usage": {}, "pheromone": {"spec": sp["id"]}}
+
+
+_wf43 = WorkflowEngine(ask=_ask43, audit=_audit_pass, optimize=_opt36,
+                       publish_check=_publish43, ph=_p43)
+_r43 = _wf43.run("T43", "做板", slots={"a": "b"})
+ok("优化卡发布前过检查模型", "optimizer_advice" in _pc43, _pc43)
+ok("检查不放行就不弹卡给用户",
+   not any(c["from"] == "optimizer" for c in _r43["cards"]), _r43["cards"])
+
+# 出稿节点也要双旁听
+_obs40.clear()
+_p45 = FakePh()
+
+
+def _ask45(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p45.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "正文", "usage": {},
+            "pheromone": {"spec": sp["id"]}, "cite": {"ok": True}, "calc": {}}
+
+
+_wf45 = WorkflowEngine(ask=_ask45, audit=_audit_pass, optimize=_optimize30,
+                       observe=_observe40, context_for=_context40, ph=_p45)
+_wf45.run("T45", "做板", slots={"a": "b"})
+ok("出稿节点触发检查/优化双旁听",
+   ("checker", "指导模型出稿") in _obs40
+   and ("optimizer", "指导模型出稿") in _obs40, _obs40)
+
+# 端到端踩到：优化模型自己的主声明把旁听记录冲掉了 —— 必须保住
+_obs46 = []
+
+
+def _observe46(task_id="", role="", model="", trigger=""):
+    _obs46.append(role)
+    return {"ok": True, "report": {"summary": "旁听正常", "findings": []},
+            "usage": {"total_tokens": 7, "cost_cny": 0.0005}}
+
+
+_p46 = FakePh()
+
+
+def _ask46(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p46.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "x", "cite": {"ok": False},
+            "calc": {"failed": [{"calc": "unknown"}]},
+            "usage": {}, "pheromone": {"spec": sp["id"]}}
+
+
+_wf46 = WorkflowEngine(ask=_ask46, audit=_audit_pass, optimize=_opt36,
+                       observe=_observe46, ph=_p46)
+_r46 = _wf46.run("T46", "做板", slots={"a": "b"})
+ok("优化模型启动后仍保留旁听记录",
+   bool(_r46["roles"]["optimizer"].get("observed")), _r46["roles"]["optimizer"])
+ok("旁听 token 没被优化模型主声明冲掉",
+   (_r46["roles"]["optimizer"]["tokens"] or 0) >= 7,
+   _r46["roles"]["optimizer"]["tokens"])
+
+# 后端 context_for 真的把四本记忆 + 信息素 + 打回日志拼起来
+ok("后端 context_for 可按角色取上下文",
+   isinstance(sv.context_for("checker", "T42"), str))
+try:
+    sv.context_for("not_a_role", "T42")
+    ok("未知角色被记忆权限挡住", False, "没有抛错")
+except ValueError:
+    ok("未知角色被记忆权限挡住（四本记忆不混用）", True)
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)
