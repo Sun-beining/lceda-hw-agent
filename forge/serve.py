@@ -2973,12 +2973,16 @@ class Handler(BaseHTTPRequestHandler):
                     params[k] = urllib.request.unquote(v)
             sid = params.get("task") or params.get("session") or ""
             role = params.get("role") or "guide"
-            wid = params.get("workspace") or session_store.workspace_of_session(sid)
+            wid = (params.get("workspace") or session_store.workspace_of_session(sid)
+                   or (session_store.workspace_id(str(ROOT)) if sid else ""))
             self._json({
                 "session": sid, "workspace": wid, "role": role,
                 "messages": session_store.rebuild_context(sid, role, wid=wid) if sid else [],
                 "surface": session_store.project_surface(sid, role, wid=wid) if sid else [],
-                "context": session_store.context_size(sid, role, wid) if sid else {},
+                "context": session_store.context_size(
+                    sid, role, wid, window=session_store.get_window(wid)) if sid else {},
+                "window": session_store.get_window(wid) if wid else "300k",
+                "windows": list(session_store.WINDOWS),
                 "events": len(session_store.load_events(sid, wid=wid)) if sid else 0,
             })
         elif p == "/api/log":
@@ -3012,7 +3016,8 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/registry/upsert",
                          "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report",
-                         "/api/session/compact"):
+                         "/api/session/compact", "/api/session/answer",
+                         "/api/session/window"):
             self._json({"error": "not found"}, 404)
             return
         n = int(self.headers.get("Content-Length") or 0)
@@ -3038,7 +3043,8 @@ class Handler(BaseHTTPRequestHandler):
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
                    "/api/keytest",
                    "/api/watch/start", "/api/watch/stop", "/api/watch/report",
-                   "/api/session/compact")
+                   "/api/session/compact", "/api/session/answer",
+                   "/api/session/window")
         if not msg and route not in _NO_MSG:
             self._json({"error": "empty message"}, 400)
             return
@@ -3062,6 +3068,40 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/watch/report":
                 self._json(daily_report())
                 return
+            if route == "/api/session/window":
+                sid = body.get("task") or ""
+                wid = (body.get("workspace") or session_store.workspace_of_session(sid)
+                       or session_store.workspace_id(str(ROOT)))
+                if body.get("window"):
+                    self._json(session_store.set_window(wid, body["window"]))
+                else:
+                    self._json({"ok": True, "workspace": wid,
+                                "window": session_store.get_window(wid),
+                                "windows": list(session_store.WINDOWS)})
+                return
+            if route == "/api/session/answer":
+                # ★ 用户点追问「确认」这一刻就留痕，不等下一轮请求。
+                #   否则会话日志里只有"下一轮的请求"，看不到"用户回答了哪几问"。
+                sid = body.get("task") or ""
+                if not sid:
+                    self._json({"ok": False, "error": "task required"}, 400)
+                    return
+                qa = body.get("qa") or []
+                lines = ["【我确认的参数】"]
+                for i, x in enumerate(qa, 1):
+                    lines.append("%d. %s → %s" % (i, str(x.get("q") or "")[:100],
+                                                 str(x.get("a") or "还没定")[:120]))
+                _c = cur_session()
+                _wid = body.get("workspace") or _c["wid"] or \
+                    session_store.workspace_of_session(sid)
+                set_session(sid, _wid, "user")
+                session_store.append_event(
+                    sid, "user/message",
+                    {"content": "\n".join(lines), "source": "ask_answer",
+                     "qa": qa[:20]},
+                    surface=True, wid=_wid)
+                self._json({"ok": True, "task": sid, "n": len(qa)})
+                return
             if route == "/api/session/compact":
                 sid = body.get("task") or body.get("session") or ""
                 wid = body.get("workspace") or session_store.workspace_of_session(sid)
@@ -3070,7 +3110,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "error": "task 和 summary 必填"}, 400)
                 else:
                     self._json(session_store.write_compaction(
-                        sid, summary, model=body.get("model") or "", wid=wid))
+                        sid, summary, model=body.get("model") or "", wid=wid,
+                        window=body.get("window") or session_store.get_window(wid)))
                 return
             if route == "/api/audit":
                 self._json(audit(body.get("md") or "", body.get("message") or "",

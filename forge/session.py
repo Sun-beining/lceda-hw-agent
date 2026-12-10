@@ -279,13 +279,54 @@ def rebuild_context(session_id: str, role: str = "", wid: str = "",
     return msgs[-max_messages:]
 
 
-def context_size(session_id: str, role: str = "", wid: str = "") -> Dict[str, Any]:
-    """上下文占用（人话层可显示，证据层给字符数）。"""
+# 上下文窗口三档（对齐主流 agent：按模型档位切换，而不是永远一个口径）
+WINDOWS: Dict[str, int] = {"300k": 300_000, "600k": 600_000, "1M": 1_000_000}
+DEFAULT_WINDOW = "300k"
+
+
+def window_tokens(name: str) -> int:
+    return WINDOWS.get(str(name), WINDOWS[DEFAULT_WINDOW])
+
+
+def context_size(session_id: str, role: str = "", wid: str = "",
+                 window: str = DEFAULT_WINDOW) -> Dict[str, Any]:
+    """上下文占用：人话层显示百分比，证据层给字符数与估算 token。"""
     msgs = rebuild_context(session_id, role=role, wid=wid)
     chars = sum(len(m.get("content", "")) for m in msgs)
+    tokens = int(chars / 1.6)              # 中文粗估：1 汉字≈1.6 token
+    cap = window_tokens(window)
     return {"messages": len(msgs), "chars": chars,
-            "approx_tokens": int(chars / 1.6),   # 中文粗估：1 汉字≈1.6 token
-            "note": "粗略估算，非官方 tokenizer"}
+            "approx_tokens": tokens,
+            "window": window, "window_tokens": cap,
+            "used_ratio": round(tokens / cap, 4) if cap else 0,
+            "note": "粗略估算，非官方 tokenizer；档位仅作预算口径"}
+
+
+def set_window(wid: str, window: str) -> Dict[str, Any]:
+    """把 workspace 的上下文档位写进 workspace_index.json。"""
+    if window not in WINDOWS:
+        return {"ok": False, "error": "未知档位：%s（可选 %s）"
+                % (window, "/".join(WINDOWS))}
+    idx = _load_index()
+    ws = idx["workspaces"].get(wid)
+    if not ws:
+        # 用户可能刚建任务还没发过消息 ⇒ workspace 尚未登记。
+        # 档位是 workspace 级偏好，先建一个再写，别让 UI 报"未知 workspace"。
+        if not wid:
+            return {"ok": False, "error": "没有 workspace"}
+        ws = {"path": "", "title": wid, "sessionIds": [],
+              "createdAt": round(time.time(), 2)}
+        idx["workspaces"][wid] = ws
+    ws["contextWindow"] = window
+    ws["updatedAt"] = round(time.time(), 2)
+    _save_index(idx)
+    return {"ok": True, "workspace": wid, "window": window,
+            "tokens": WINDOWS[window]}
+
+
+def get_window(wid: str) -> str:
+    ws = _load_index()["workspaces"].get(wid) or {}
+    return str(ws.get("contextWindow") or DEFAULT_WINDOW)
 
 
 def shadow_surface(session_id: str, seqs: List[int], reason: str,
@@ -310,13 +351,28 @@ def shadow_surface(session_id: str, seqs: List[int], reason: str,
 
 
 def write_compaction(session_id: str, summary: str, model: str = "",
-                     usage: Optional[Dict] = None, wid: str = "") -> Dict[str, Any]:
-    """压缩：日志事件四连 + 一条 replace 的 user/message 遮蔽旧 surface。"""
+                     usage: Optional[Dict] = None, wid: str = "",
+                     window: str = DEFAULT_WINDOW,
+                     keep_recent: int = 4) -> Dict[str, Any]:
+    """压缩：日志事件四连 + 一条 replace 的 user/message 遮蔽旧 surface。
+
+    ★ 按档位保留最近 `keep_recent` 条 —— 300k 档压得狠，1M 档可以松一些；
+      前台传档位，后端据此决定保留范围。原始事件一条不删。
+    """
     nodes = project_surface(session_id, wid=wid)
     if not nodes:
         return {"ok": False, "error": "没有可压缩的 surface"}
-    start, end = nodes[0]["seq"], nodes[-1]["seq"]
-    seqs = [n["seq"] for n in nodes]
+    cap = window_tokens(window)
+    if cap >= 1_000_000:
+        keep_recent = max(keep_recent, 8)
+    elif cap >= 600_000:
+        keep_recent = max(keep_recent, 6)
+    keep = nodes[-max(1, keep_recent):]
+    if len(nodes) <= len(keep):
+        return {"ok": False, "error": "没有足够的历史可压缩（已有 %d 条）" % len(nodes)}
+    cut = len(nodes) - len(keep)
+    start, end = nodes[0]["seq"], nodes[cut - 1]["seq"]
+    seqs = [n["seq"] for n in nodes[:cut]]
     cid = uuid.uuid4().hex[:12]
     append_event(session_id, "compaction/start", {"compactionId": cid},
                  wid=wid)
@@ -325,11 +381,13 @@ def write_compaction(session_id: str, summary: str, model: str = "",
                   "shadowedRange": {"start": start, "end": end},
                   "shadowedSeqs": seqs, "shadowedTokenCount":
                       sum(len(n["msg"].get("content", "")) for n in nodes) // 2,
-                  "model": model, "usage": usage or {}}, wid=wid)
+                  "model": model, "usage": usage or {}, "window": window,
+                  "keptRecent": [n["seq"] for n in keep]}, wid=wid)
     repl = append_event(
         session_id, "user/message",
-        {"content": "【会话摘要 · 压缩自更早的对话】\n" + summary[:4000],
-         "source": "compaction"},
+        {"content": "【会话摘要 · %s 档压缩自更早的 %d 条对话】\n%s"
+                    % (window, len(seqs), summary[:4000]),
+         "source": "compaction", "window": window},
         surface=True,
         surface_op={"op": "replace", "startSeq": start, "endSeq": end},
         source_seqs=seqs, wid=wid)

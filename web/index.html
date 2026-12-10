@@ -438,6 +438,9 @@
   ul.lt-steps li b{font-weight:500;color:var(--text-primary)}
   ul.lt-steps li span{margin-left:6px}
   ul.lt-steps li em{float:right;font-style:normal;font-size:11px;opacity:.7}
+  .ctx-use{color:var(--accent-ink);font-variant-numeric:tabular-nums}
+  select.mini{font-size:11.5px;padding:2px 4px;border:1px solid var(--border-tertiary);
+              border-radius:4px;background:var(--background-primary);color:var(--text-primary)}
   footer{padding:8px 4px 0;color:var(--muted);font-size:11.5px;display:flex;gap:14px;flex-wrap:wrap}
 </style>
 </head>
@@ -834,6 +837,29 @@ function askKey(q, i) {
 function pickedAsk(bubble, q, i) {
   const el = bubble.querySelector('input[name="' + askKey(q, i) + '"]:checked');
   return el ? el.value : "";
+}
+
+/* ★ 追问答案必须像用户亲手发的一条消息那样留在对话里（对齐 ChatGPT）。
+   以前点完"确认并生成"卡片直接 remove，答案凭空消失 —— 模型拿不到、
+   人也看不到，上下文等于断了。这里把 Q&A 变成一条可见的用户气泡。 */
+function commitAskAnswers(qa, note) {
+  if (!qa || !qa.length) return;
+  const lines = qa.map((x, i) => `${i + 1}. ${x.q || "问题"}\n   → ${x.a || "还没定"}`);
+  const text = (note || "我确认这些参数：") + "\n" + lines.join("\n");
+  addMsg("me", esc(text).replace(/\n/g, "<br>"));
+  pushHist("me", text);
+  // ★ 同步写服务端会话日志 — 用户这个动作本身也是聊天记录的一部分
+  try {
+    fetch("/api/session/answer", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(withConn({ task: CUR_TASK, qa: qa }))
+    }).catch(() => {});
+  } catch (e) {}
+  const t = addMsg("forge", "");
+  const b = t.querySelector(".bubble");
+  b.innerHTML = `<span class="hint">收到，我把这些答案带上，继续下一步。</span>`;
+  pushHist("forge", "收到，我把这些答案带上，继续下一步。");
+  return t;
 }
 
 function askHtml(qs, meta) {
@@ -2328,6 +2354,7 @@ function restoreAsk() {
     }));
     bubble.querySelector(".ask").remove();
     saveAsk(null);
+    commitAskAnswers(qa);
     await discussNext(LAST_REQ || "", Object.assign({}, a.slots || {}, picks),
                       qa, 2, bubble, LAST_MODEL || "");
   };
@@ -2520,10 +2547,26 @@ async function renderServerHistory() {
     const bar = document.createElement("div");
     bar.className = "hint";
     bar.style.cssText = "font-size:11.5px;color:var(--muted);padding:4px 6px;border-bottom:1px solid var(--border-tertiary)";
+    const pct = Math.round((c.used_ratio || 0) * 100);
+    const opts = (d.windows || ["300k", "600k", "1M"]).map(w =>
+      `<option value="${w}" ${w === (d.window || "300k") ? "selected" : ""}>${w}</option>`
+    ).join("");
     bar.innerHTML = `<b>服务端会话</b> · ${d.events || 0} 条事件 · ${c.messages || 0} 条可见消息`
-      + ` · 约 ${c.approx_tokens || 0} tokens（估算，非官方 tokenizer）`
-      + ` <button class="mini" id="btnCompact" style="margin-left:8px">压缩上下文</button>`;
+      + ` · <span class="ctx-use">占用 ${pct}%（约 ${c.approx_tokens || 0} tokens）</span>`
+      + ` <select id="ctxWindow" class="mini" style="margin-left:8px">${opts}</select>`
+      + ` <button class="mini" id="btnCompact" style="margin-left:6px">压缩上下文</button>`;
     msgs.appendChild(bar);
+    const sel = bar.querySelector("#ctxWindow");
+    if (sel) sel.onchange = async () => {
+      try {
+        await fetch("/api/session/window", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(withConn({ task: CUR_TASK, window: sel.value }))
+        });
+        flash("上下文档位切到 " + sel.value);
+        await renderServerHistory();
+      } catch (e) { flash("切换失败：" + String(e.message || e)); }
+    };
     const cb = bar.querySelector("#btnCompact");
     if (cb) cb.onclick = showCompact;
     d.messages.forEach(m => {
@@ -2542,6 +2585,12 @@ function showCompact() {
   if (!m || !b) return;
   b.innerHTML = `
     <p style="margin:0 0 8px">把更早的对话压成一段摘要。原始事件不删，只是不再占用模型上下文。</p>
+    <p style="margin:0 0 6px">按档位压缩：
+      <select id="compactWin" class="mini">
+        <option value="300k">300k（压得最狠，留最近 4 条）</option>
+        <option value="600k">600k（留最近 6 条）</option>
+        <option value="1M">1M（留最近 8 条）</option>
+      </select></p>
     <textarea id="compactText" style="width:100%;height:120px;box-sizing:border-box"
       placeholder="要保留的关键信息：已确认参数、做过的取舍、还没解决的问题…"></textarea>
     <div style="display:flex;gap:6px;margin-top:8px">
@@ -2557,7 +2606,8 @@ function showCompact() {
     try {
       const r = await (await fetch("/api/session/compact", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task: CUR_TASK, summary: text })
+        body: JSON.stringify({ task: CUR_TASK, summary: text,
+                               window: (b.querySelector("#compactWin") || {}).value || "300k" })
       })).json();
       m.hidden = true;
       if (r.ok) {
@@ -2998,6 +3048,7 @@ async function generate(req, opts) {
           const qa = d.questions.map((q, qi) => ({
             q: q.q, a: slots[askKey(q, qi)] || "还没定"
           }));
+          commitAskAnswers(qa);
           await discussNext(req, slots, qa, 2, bubble, mdl);
         };
         bubble.querySelector("#askSkip").onclick = async () => {
@@ -3076,12 +3127,14 @@ async function discussNext(req, slots, qa, round, bubble, model) {
       + askHtml(d.questions, { dynamic: true });
     bubble.querySelector("#askOk").onclick = async () => {
       const add = {};
-      d.questions.forEach(q => {
+      d.questions.forEach((q, qi) => {
         const picked = bubble.querySelector('input[name="' + askKey(q, qi) + '"]:checked');
         add[askKey(q, qi)] = picked ? picked.value : "还没定";
       });
       bubble.querySelector(".ask").remove();
-      const nq = qa.concat(d.questions.map((q, qi) => ({ q: q.q, a: add[askKey(q, qi)] })));
+      const answered = d.questions.map((q, qi) => ({ q: q.q, a: add[askKey(q, qi)] }));
+      commitAskAnswers(answered);
+      const nq = qa.concat(answered);
       await discussNext(req, Object.assign({}, slots, add), nq, round + 1, bubble, model);
     };
     bubble.querySelector("#askSkip").onclick = async () => {
@@ -3165,6 +3218,9 @@ async function finishApi(req, slots, bubble, model, round) {
           add[askKey(q, qi)] = picked ? picked.value : "按你的建议定，并标 [我定] + 给依据";
         });
         bubble.querySelector(".ask").remove();
+        commitAskAnswers((d.questions || []).map((q, qi) => ({
+          q: q.q, a: add[askKey(q, qi)]
+        })));
         await finishApi(req, Object.assign({}, slots, add), bubble, model, round + 1);
       };
       bubble.querySelector("#askSkip").onclick = async () => {

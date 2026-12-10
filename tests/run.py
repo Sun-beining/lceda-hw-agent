@@ -1465,6 +1465,10 @@ try:
 except ValueError:
     ok("标 ignorable 也不掩盖未知必需事件", True)
 
+# 补到 8 条 surface：300k 档默认留最近 4 条，历史不足时不该硬压
+for _i in range(5):
+    SS.append_event(_sid, "user/message", {"content": "补充历史 %d" % _i},
+                    surface=True, wid=_wid)
 _before6 = len(SS.load_events(_sid, wid=_wid))
 _comp6 = SS.write_compaction(_sid, "用户要 LED 屏，已问层数",
                              model="m", wid=_wid)
@@ -1612,6 +1616,57 @@ ok("前端渲染与收集共用 askKey（不会渲染/收集错位）",
    _js.count("askKey(q, qi)"))
 ok("切任务有代次闸门（异步不覆盖新界面）",
    "TASK_GEN" in _js and "gen !== TASK_GEN" in _js)
+
+print()
+print("=" * 66)
+print("  [35] 追问答案进对话 · 上下文三档")
+print("=" * 66)
+_js2 = open("web/index.html", encoding="utf-8").read()
+ok("追问确认后答案渲染成用户气泡",
+   "commitAskAnswers(qa)" in _js2 and 'addMsg("me", esc(text)' in _js2)
+ok("追问答案写入服务端会话日志",
+   "/api/session/answer" in _js2 and '"source": "ask_answer"' in
+   open("forge/serve.py", encoding="utf-8").read())
+ok("所有 askOk 路径都调用答案提交",
+   _js2.count("commitAskAnswers(") >= 4, _js2.count("commitAskAnswers("))
+
+ok("三档窗口常量正确",
+   SS.WINDOWS == {"300k": 300000, "600k": 600000, "1M": 1000000},
+   SS.WINDOWS)
+ok("未知档位回落到 300k", SS.window_tokens("bogus") == 300000)
+ok("workspace 可切档位",
+   SS.set_window(_w8["id"], "1M").get("ok")
+   and SS.get_window(_w8["id"]) == "1M")
+ok("非法档位被拒绝", SS.set_window(_w8["id"], "9M").get("ok") is False)
+
+_csz = SS.context_size("T-SHADOW", "guide", wid=_w8["id"], window="300k")
+_csz1 = SS.context_size("T-SHADOW", "guide", wid=_w8["id"], window="1M")
+ok("占用率随档位变化（同一对话）",
+   _csz["window_tokens"] == 300000 and _csz1["window_tokens"] == 1000000
+   and _csz["used_ratio"] > _csz1["used_ratio"],
+   (_csz["used_ratio"], _csz1["used_ratio"]))
+
+# 压缩按档位保留不同条数
+def _mk_session_for_compact(tag, n=12):
+    w = SS.ensure_workspace("E:/Proj/" + tag, tag)
+    sid = "T-" + tag
+    SS.new_session("E:/Proj/" + tag, tag, session_id=sid)
+    for i in range(n):
+        SS.append_event(sid, "user/message", {"content": "第%d条消息" % i},
+                        surface=True, wid=w["id"])
+    return sid, w["id"]
+
+_sc, _wc = _mk_session_for_compact("C300")
+_rc = SS.write_compaction(_sc, "摘要", wid=_wc, window="300k")
+ok("300k 档压缩遮蔽更多历史", _rc.get("ok") and _rc.get("shadowed", 0) >= 8,
+   _rc)
+ok("压缩事件带档位信息",
+   SS.load_events(_sc, wid=_wc)[-2]["data"].get("window") == "300k")
+_sc2, _wc2 = _mk_session_for_compact("C1M")
+_rc2 = SS.write_compaction(_sc2, "摘要", wid=_wc2, window="1M")
+ok("1M 档保留更多最近消息",
+   _rc2.get("shadowed", 0) < _rc.get("shadowed", 0),
+   (_rc.get("shadowed"), _rc2.get("shadowed")))
 
 print()
 print("=" * 66)
