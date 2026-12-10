@@ -1952,6 +1952,15 @@ function showConfirm(x) {
     })).json();
     b.querySelector("#cfMsg").textContent = r.ok ? "已批准" : (r.error || "失败");
     setTimeout(close, 500);
+    if (r.ok && x.kind === "consult") {
+      // ★ 批准跨模型沟通后 agent 自己接着走 —— 不用你重发一遍需求。
+      //   后端会消费这条 consult，让指导模型按检查意见重生成（见 workflow.py）。
+      setTimeout(async () => {
+        SKIP_ROUTE = true;
+        try { await generate("已批准沟通，请继续", { skipRoute: true }); }
+        finally { SKIP_ROUTE = false; }
+      }, 600);
+    }
   };
   b.querySelector("#cfNo").onclick = async () => {
     await fetch("/api/pheromone/approve", {
@@ -2020,6 +2029,13 @@ function showAskCard(x) {
       body: JSON.stringify({ task: CUR_TASK, id: x.id, text: t })
     });
     close();
+    if (x.from === "optimizer") {
+      // 优化请求不是新电路需求 —— 记下即可，别让指导模型拿它去追问板子参数
+      const m = addMsg("forge", "");
+      m.querySelector(".bubble").innerHTML =
+        `<p>已记下：<b>${esc(t)}</b>。优化模型会在下一轮监控里带上这个决定。</p>`;
+      return;
+    }
     // ★ 答完接着干：带 skip_route，别再判一次意图
     SKIP_ROUTE = true;
     try {
@@ -2116,12 +2132,19 @@ async function renderTasks(box) {
       if (r.ok) {
         localStorage.setItem("forge_last_ws", workspace);
         const w = r.workspace || {};
-        if (w.path) {
-          localStorage.setItem("forge_last_task_dir", w.path);
-        }
+        if (w.path) localStorage.setItem("forge_last_task_dir", w.path);
         switchTask(r.task_id);
+        // ★ 建完必须告诉用户两件事：产物落在哪、接下来干什么
+        //   （实测：建了两个任务都只有 meta，用户不知道该说什么）
         if (w.ok === false) {
-          alert("任务建好了，但文件夹没建成：\n" + (w.error || "未知") + "\n任务仍可用（存在默认目录）。");
+          alert("任务建好了，但文件夹没建成：\n" + (w.error || "未知")
+                + "\n任务仍可用（存在默认目录）。");
+        } else if (w.path) {
+          const t0 = addMsg("forge", "");
+          t0.querySelector(".bubble").innerHTML =
+            `<p>任务「<b>${esc(title)}</b>」建好了。</p>
+             <p class="hint">产物目录：<code>${esc(w.path)}</code></p>
+             <p>说说你要做什么板子 —— 我先问清楚关键参数，再出原理图设计指导文件。</p>`;
         }
       } else {
         box.querySelector("#ntMsg").textContent = r.error || "创建失败";
@@ -2337,6 +2360,47 @@ async function apiAsk(message, slots, model, round) {
   });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return await r.json();
+}
+
+/* ★ 四模型工作流入口：一次请求 = 四个模型各按职责走一圈。
+   w.roles 是四个模型各自的声明（做了什么 / 在等什么 / 花了多少），
+   w.reply 是给用户的内容，格式和旧 /api/ask 一致，所以下面的渲染逻辑不用推倒重来。 */
+async function apiRound(message, slots, model, round, mode) {
+  const r = await fetch("/api/round", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(withConn({
+      message, slots: slots || {}, model: model || "", task: CUR_TASK,
+      awaiting: !!document.querySelector(".ask"),
+      skip_route: SKIP_ROUTE, round: round || 1,
+      mode: mode || "requirement",
+      thinking: !!(document.getElementById("think") || {}).checked
+    }))
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return await r.json();
+}
+
+/* 把四个模型的这一轮工作摊开给人看 —— 防黑箱：看得见谁在干活、谁在挂起。 */
+function workflowHtml(w) {
+  if (!w || !w.roles) return "";
+  const NAMES = { guide: "指导模型", executor: "执行模型",
+                  checker: "检查模型", optimizer: "优化模型" };
+  const rows = ["guide", "executor", "checker", "optimizer"].map(k => {
+    const r = w.roles[k] || {};
+    const st = r.state || "";
+    const cls = (st === "done" || st === "published") ? "ok"
+              : (st === "blocked" || st === "rework") ? "no" : "tag";
+    const cost = (r.cost != null && r.cost !== "")
+      ? " · ¥" + Number(r.cost).toFixed(4) : "";
+    return `<li><b>${NAMES[k]}</b> <span class="${cls}">${esc(r.state_label || st)}</span>
+      — ${esc(r.headline || "")}
+      ${r.waiting_for ? `<span style="color:var(--muted)">（等：${esc(r.waiting_for)}）</span>` : ""}
+      ${r.tokens ? `<span style="color:var(--muted)">${r.tokens} tokens${cost}</span>` : ""}
+      ${r.detail ? `<div style="color:var(--muted);font-size:11.5px;margin-top:2px">${esc(r.detail)}</div>` : ""}</li>`;
+  }).join("");
+  return `<details class="think" open><summary>四模型工作流 · 第 ${w.round || 0} 轮
+      · ${esc(w.state_label || w.state || "")} · ${w.elapsed_ms || 0}ms</summary>
+      <ul class="stages">${rows}</ul></details>`;
 }
 
 function ticker(text) {
@@ -2683,12 +2747,15 @@ async function generate(req, opts) {
   if (SERVED) {
     try {
       const mdl = (document.getElementById("model") || {}).value || "";
-      const d = await apiClarify(req, mdl);
+      // ★ 不再只找指导模型说话 —— 一次请求，四个模型各按职责走一圈
+      const w = await apiRound(req, {}, mdl, 1);
       tk.stop();
+      noteTask(w);
+      const d = w.reply || w;
+      const wf = workflowHtml(w);
       if (d.kind === "reply") {
-        // ★ 模型自己判断这句话不用干活 —— 直接把它的话显示出来
-        noteTask(d);
-        bubble.innerHTML = `<p style="white-space:pre-wrap">${esc(d.reply || "")}</p>`
+        // ★ 模型自己判断这句话不用干活 —— 四模型仍都收到，但按职责都不动手
+        bubble.innerHTML = wf + `<p style="white-space:pre-wrap">${esc(d.reply || "")}</p>`
           + (d.route ? `<p class="hint">判断：${esc(d.route.intent)}${d.route.why ? " · " + esc(d.route.why) : ""}</p>` : "")
           + `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${
               (d.usage && d.usage.total_tokens) ? d.usage.total_tokens + " tokens" : ""}</div>`;
@@ -2709,7 +2776,7 @@ async function generate(req, opts) {
              下面 ${d.questions.length} 条是内置兜底清单。<br>原因：${esc(d.llm_error || "未知")}
              <br>你可以直接点"跳过，先出稿"，或换个模型再试。</div>`
           : "";
-        bubble.innerHTML = stagesHtml(d) + warn
+        bubble.innerHTML = wf + stagesHtml(d) + warn
           + `<p><b>${d.questions.length}</b> 个参数会改变结论 —— 先定这些。</p>`
           + askHtml(d.questions, { dynamic: d.dynamic });
         bubble.querySelector("#askOk").onclick = async () => {
@@ -2729,8 +2796,22 @@ async function generate(req, opts) {
       } else if (d.kind === "doc") {
         LAST_REQ = req; LAST_SLOTS = {}; LAST_MODEL = mdl;
         showDoc(d, bubble);
+        bubble.insertAdjacentHTML("afterbegin", wf);
+      } else if (d.kind === "rework") {
+        // ★ 检查模型打回：稿子不发布，只给意见 + 等待你批准沟通
+        noteTask(d);
+        bubble.innerHTML = wf + stagesHtml(d)
+          + `<div class="warnbox"><b>检查模型把这版打回了 —— 稿子没有发给你，也没有交给执行模型。</b>
+             <br>${esc(d.summary || "")}</div>`
+          + ((d.check || {}).summary ? `<p>${esc(d.check.summary)}</p>` : "")
+          + ((d.issues || []).length
+             ? `<ol>${d.issues.map(i => `<li><b>[${esc(i.severity || "mid")}]</b>
+                  ${esc(i.what || "")}<br><span class="muted">改法：${esc(i.fix || "")}</span></li>`).join("")}</ol>`
+             : "")
+          + `<p class="hint">沟通申请已弹给你；批准后指导模型会自动重生成。</p>`;
+        pollPending();
       } else {
-        bubble.innerHTML = `<p class="hint">模型没给出有效问题（${esc(d.llm_error || "未知")}），改用兜底清单。</p>`
+        bubble.innerHTML = wf + `<p class="hint">模型没给出有效问题（${esc(d.llm_error || "未知")}），改用兜底清单。</p>`
           + askHtml(d.questions || [], { dynamic: false });
       }
       send.disabled = false;
@@ -2846,8 +2927,10 @@ async function finishApi(req, slots, bubble, model, round) {
     : "模型正在写文档（约 10~30 秒），写完会做引用校验");
   bubble.innerHTML = ""; bubble.appendChild(tk);
   try {
-    const d = await apiAsk(req, slots, model || "", round);
+    const w = await apiRound(req, slots, model || "", round);
     tk.stop();
+    const d = w.reply || w;
+    const wf = workflowHtml(w);
     if (d.kind === "ask") {
       // ★ 出稿闸门：文档里还有"待你拍板" → 不当成品交付，转成追问。
       //   用户原话：「按理来说要沟通确认好了之后，直接产出结构化文件交给执行模型」。
@@ -2862,7 +2945,7 @@ async function finishApi(req, slots, bubble, model, round) {
            <details class="think"><summary>先看草稿</summary>
              <pre>${esc(d.draft.slice(0, 4000))}</pre></details>`
         : "";
-      bubble.innerHTML = stagesHtml(d) + `<p><b>${why}</b></p>` + draftNote
+      bubble.innerHTML = wf + stagesHtml(d) + `<p><b>${why}</b></p>` + draftNote
         + askHtml(d.questions, { dynamic: true });
       bubble.querySelector("#askOk").onclick = async () => {
         const add = {};
@@ -2881,7 +2964,17 @@ async function finishApi(req, slots, bubble, model, round) {
       };
       return;
     }
+    if (d.kind === "rework") {
+      noteTask(d);
+      bubble.innerHTML = wf + stagesHtml(d)
+        + `<div class="warnbox"><b>检查模型打回，等您批准跨模型沟通。</b><br>${esc(d.summary || "")}</div>`
+        + `<ol>${(d.issues || []).map(i => `<li><b>[${esc(i.severity || "mid")}]</b>
+             ${esc(i.what || "")}<br><span class="muted">改法：${esc(i.fix || "")}</span></li>`).join("")}</ol>`;
+      pollPending();
+      return;
+    }
     showDoc(d, bubble);
+    bubble.insertAdjacentHTML("afterbegin", wf);
   } catch (e) {
     tk.stop();
     bubble.innerHTML = `<p class="hint">后端出错：${esc(String(e.message || e))}</p>`;

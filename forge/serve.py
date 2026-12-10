@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import kb, memory, pheromone, registry, toolsmith
+from . import kb, memory, pheromone, registry, toolsmith, workflow
 from .calc import basic as calc
 from .judge import cite, reuse
 from .judge.cite import CALC_CALL_RE
@@ -1476,6 +1476,34 @@ def cycle(message: str, slots: Dict[str, str], model: str = "",
     return out
 
 
+# ═══════════════════════════════════════════════════════════════
+# 四模型自动工作流 —— 一次前端请求 = 四模型各按职责走一圈
+#   ★ 与 cycle() 的区别：cycle 是固定顺序流水线（前端没在用）；
+#     run_round 是状态机，决定谁开工、谁挂起、谁主动提请求，
+#     并且"检查通过才发布"是硬闸门（forge/workflow.py）。
+# ═══════════════════════════════════════════════════════════════
+_WF = workflow.WorkflowEngine(
+    clarify=lambda message, model: clarify(message, model),
+    ask=lambda message, slots, model="", round_no=1, task_id="":
+        ask(message, slots, model=model, round_no=round_no, task_id=task_id),
+    audit=lambda md, message, task_id="", **kw:
+        audit(md, message, task_id=task_id, **kw),
+    optimize=lambda task_id="", model="", **kw:
+        optimize(model=model, task_id=task_id),
+    ph=pheromone,
+    record=_record,
+)
+
+
+def run_round(task_id: str, message: str, slots: Optional[Dict] = None,
+              model: str = "", round_no: int = 1,
+              mode: str = "requirement") -> Dict[str, Any]:
+    """前端每次对话都走这里 —— 返回的不是"某个模型的回答"，
+    而是四个模型这一轮各自做了什么/在等什么，加上给你的内容和待办卡片。"""
+    return _WF.run(task_id, message, slots=slots, model=model,
+                   round_no=round_no, mode=mode)
+
+
 def _slot_fallback(message: str) -> List[Dict]:
     """兜底：内置 5 槽位（只在模型不可用时用，且会被标 fallback）。"""
     return [dict(s, impact="") for s in missing_slots(message, {})] or [dict(s, impact="") for s in SLOTS]
@@ -2419,7 +2447,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/api/ask", "/api/clarify", "/api/pref", "/api/discuss",
+        if route not in ("/api/ask", "/api/round", "/api/clarify", "/api/pref", "/api/discuss",
                          "/api/audit", "/api/optimize",
                          "/api/tools/draft", "/api/tools/install", "/api/cycle",
                          "/api/pheromone/approve", "/api/pheromone/consult",
@@ -2587,10 +2615,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(registry.probe(t) if t else {"ok": False, "error": "没有这个工具"})
                 return
             if route == "/api/cycle":
-                # ★ 一次跑完四模型（指导→检查→优化→造工具）
+                # ★ 一次跑完四模型（指导→检查→优化→造工具）—— 旧的固定流水线，保留兼容
                 self._json(cycle(msg, body.get("slots") or {}, mdl,
                                  round_no=int(body.get("round") or 1),
                                  do_tool=bool(body.get("tool", True))))
+                return
+            if route == "/api/round":
+                # ★ 四模型工作流入口：一次请求 = 四个模型各按职责走一圈。
+                #   闲聊也走一圈 —— 四模型都收到，但按职责只有指导模型回话。
+                _tid = body.get("task") or pheromone.new_task(msg)
+                if not body.get("skip_route"):
+                    _ri = route_intent(msg, has_task=bool(body.get("task")),
+                                       awaiting=bool(body.get("awaiting")), model=mdl)
+                    if _ri["intent"] in ("chat", "meta", "unclear"):
+                        self._json(_WF.chat(_tid, _ri["reply"], intent=_ri["intent"],
+                                            model=_ri.get("model") or "",
+                                            usage=_ri.get("usage")))
+                        return
+                self._json(run_round(
+                    _tid, msg, slots=body.get("slots") or {}, model=mdl,
+                    round_no=int(body.get("round") or 1),
+                    mode=body.get("mode") or "requirement"))
                 return
             if route == "/api/tools/draft":
                 # 优化模型造一支计算器（只造不装）

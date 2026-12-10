@@ -91,6 +91,9 @@ KIND_DOC = {
     "spec": "可执行规格：每个参数都已定值，未定的不许出现（要写进 open_risks）",
     "decision": "决策：谁定的（user/ai）、依据、代价、可否推翻",
     "assumption": "假设：下游可以证伪的命题，附'如果错了会怎样'",
+    "questions": "指导模型的提问草案：**要先经检查模型预审**才发给用户（不是最终答案）",
+    "precheck": "检查模型对提问的预审：数量/重复/选项三项，过不了就退回重问",
+    "draft": "指导文件草稿：**待检查模型终审**，未通过前不许发布、不许当产物",
     "artifact": "产物：文件路径/网表/几何数据，以及生成它的工具与版本",
     "gate_result": "判据结果：ERC/DRC/重叠/网表一致性，逐项 pass/fail + 证据",
     "verdict": "审查结论：pass/rework + 缺陷清单（定位到原文 + 处方）",
@@ -149,17 +152,29 @@ def _safe_name(s: str, fallback: str) -> str:
 def ensure_workspace(task_id: str, title: str = "", root: str = "") -> Dict[str, Any]:
     """在工作空间里**真的建出任务文件夹**，并写一份 task.json。
 
-    用户实测反馈（2026-12-10）：「选择文件保存位置后，任务创建后也没有在相应的地方生成文件夹」
-    —— 之前 workspace 只是个字符串，什么都没落盘。现在：
-      · 选了文件夹 → 在它下面建 `<任务名>/`，里面放 task.json
-      · 没选      → 建在 `.forge_memory/tasks/<task_id>/`（默认位置，也要能看见）
+    用户实测反馈（2026-12-10）：
+      「如果不选工作空间的文件目录，默认把任务建立到软件的任务存放目录里，
+        按照不同的任务分好类」
+      —— 之前默认目录用**任务号**命名（`tasks/T-12101930-0dcb/`），
+         而自选目录用**任务名**（`Desktop/LDO供电板/`），两套规则、人看不懂。
+
+    现在统一：**文件夹一律用任务名**。
+      · 选了目录 → `<所选目录>/<任务名>/`
+      · 没选     → `<软件数据目录>/tasks/<任务名>/`
+      · 同名被别的任务占了 → 加任务号后 4 位：`<任务名>-ce8c/`
+    任务号写在 task.json 里，靠它反查，不靠目录名。
     """
-    fallback = task_id
-    name = _safe_name(title, fallback)
-    if root:
-        d = Path(root) / name
-    else:
-        d = ROOT.parent / "tasks" / task_id
+    name = _safe_name(title, task_id)
+    base = Path(root) if root else (ROOT.parent / "tasks")
+    d = base / name
+    # 同名目录已被**另一个**任务占用 → 加后缀，避免两个任务写进同一个文件夹
+    try:
+        if d.is_dir() and (d / "task.json").is_file():
+            old = json.loads((d / "task.json").read_text(encoding="utf-8"))
+            if old.get("task_id") not in (None, "", task_id):
+                d = base / ("%s-%s" % (name, task_id[-4:]))
+    except Exception:                                     # noqa: BLE001
+        pass
     created = False
     try:
         if not d.is_dir():
@@ -421,6 +436,37 @@ def reply(task_id: str, from_role: str, to_pid: str, answer: str) -> Dict[str, A
     return leave(task_id, from_role, "consult_reply",
                  {"answer": answer[:800], "to_consult": to_pid},
                  summary=answer[:120], deps=[to_pid])
+
+
+def consume(task_id: str, pid: str, by_role: str) -> Dict[str, Any]:
+    """标记一条跨模型沟通**已经被下游读过**。
+
+    用户批准 consult 后，指导模型下一轮会读到它并重生成；
+    读过就打 consumed_by 标记，避免"批准一次、无限重生成"。
+    痕迹本身保留（仍可审计），只是不再触发动作。
+    """
+    items = _load(task_id)
+    for it in items:
+        if it["id"] == pid:
+            cb = it.setdefault("consumed_by", [])
+            if by_role not in cb:
+                cb.append(by_role)
+                it["consumed_ts"] = round(time.time(), 2)
+                _save(task_id, items)
+            return {"ok": True, "id": pid, "consumed_by": cb}
+    return {"ok": False, "error": "没找到 %s" % pid}
+
+
+def unconsumed(task_id: str, kind: str = "consult", to_role: str = "") -> List[Dict[str, Any]]:
+    """已批准、但下游还没读过的痕迹 —— 下一轮开工时要消费掉。"""
+    out = []
+    for it in board(task_id, kind=kind):
+        if to_role and it.get("to") != to_role:
+            continue
+        if it.get("consumed_by"):
+            continue
+        out.append(it)
+    return out
 
 
 def revoke(task_id: str, pid: str, why: str = "") -> Dict[str, Any]:

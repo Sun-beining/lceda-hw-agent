@@ -714,7 +714,10 @@ ok("task.json 里记了 workspace_root",
 # 没给工作空间 → 落到默认目录
 _t3 = ph.new_task("", "", "无工作空间的任务")
 _r3 = ph.ensure_workspace(_t3, "无工作空间的任务", "")
-ok("没给工作空间 → 落到默认目录", _r3["ok"] and _t3 in _r3["path"], _r3["path"])
+# ★ 2026-12-10 改约定：默认目录用**任务名**命名（不是任务号）
+ok("没给工作空间 → 落到默认目录（按任务名）",
+   _r3["ok"] and "无工作空间的任务" in _r3["path"] and "tasks" in _r3["path"],
+   _r3["path"])
 # 名字里的非法字符要被替换
 _r4 = ph.ensure_workspace(ph.new_task("", str(_ws), 'a/b:c*d'), 'a/b:c*d', str(_ws))
 ok("非法字符被替换", _r4["ok"] and not any(c in _pl.Path(_r4["path"]).name for c in "/:*"),
@@ -910,6 +913,289 @@ _o_v2, _r_v2, _, _, _ = sv.calc_fill("压降 [CALC:voltage_drop_mv(current_ma=10
 ok("压降：current_a=1 与 current_ma=1000 一致",
    abs(_r_v1[0]["value"] - _r_v2[0]["value"]) < 1e-9,
    (_r_v1[0]["value"], _r_v2[0]["value"]))
+
+
+print()
+print("=" * 66)
+print("  [29] 任务文件夹命名：默认也按任务名（不是任务号）")
+print("=" * 66)
+import tempfile as _tf4, pathlib as _pl4
+_ws4 = _pl4.Path(_tf4.mkdtemp())
+_t_a = ph.new_task("", "", "LED显示屏")
+_r_a = ph.ensure_workspace(_t_a, "LED显示屏", "")
+ok("默认目录用**任务名**命名（不是任务号）",
+   _pl4.Path(_r_a["path"]).name == "LED显示屏", _pl4.Path(_r_a["path"]).name)
+ok("默认目录在软件的 tasks/ 下",
+   _pl4.Path(_r_a["path"]).parent.name == "tasks", str(_r_a["path"]))
+# 同名任务不许写进同一个文件夹
+_t_b = ph.new_task("", "", "LED显示屏")
+_r_b = ph.ensure_workspace(_t_b, "LED显示屏", "")
+ok("同名第二个任务 → 自动加后缀，不串目录",
+   _r_a["path"] != _r_b["path"] and _r_b["path"].startswith(_r_a["path"]),
+   _pl4.Path(_r_b["path"]).name)
+ok("后缀是任务号后 4 位", _pl4.Path(_r_b["path"]).name.endswith(_t_b[-4:]),
+   _pl4.Path(_r_b["path"]).name)
+# 自选目录也用任务名（两套规则统一）
+_t_c = ph.new_task("", "", "LDO供电板")
+_r_c = ph.ensure_workspace(_t_c, "LDO供电板", str(_ws4))
+ok("自选目录同样用任务名", _pl4.Path(_r_c["path"]).name == "LDO供电板")
+ok("自选目录落在所选父目录下",
+   _pl4.Path(_r_c["path"]).parent == _ws4, str(_pl4.Path(_r_c["path"]).parent))
+# 目录名可反查任务号
+ok("task.json 里记着 task_id",
+   _t_a in (_pl4.Path(_r_a["path"]) / "task.json").read_text(encoding="utf-8"))
+
+print()
+print("=" * 66)
+print("  [30] 四模型工作流：每次对话四个模型都走一圈")
+print("=" * 66)
+from forge.workflow import WorkflowEngine       # noqa: E402
+
+
+class FakePh:
+    """内存版信息素板 —— 状态机可以脱离磁盘/LLM 单测（铁律 1）。"""
+
+    def __init__(self):
+        self.items, self.n = [], 0
+
+    def leave(self, tid, role, kind, payload, summary="", deps=None,
+              confidence=1.0, needs_approval=False, to_role=""):
+        self.n += 1
+        it = {"id": "P-%04d" % self.n, "task_id": tid, "from": role, "to": to_role,
+              "kind": kind, "payload": payload, "summary": summary,
+              "deps": list(deps or []), "confidence": confidence,
+              "status": "pending" if needs_approval else "active",
+              "consumed_by": []}
+        self.items.append(it)
+        return it
+
+    def _live(self, tid):
+        by = {x["id"]: x for x in self.items}
+        return [x for x in self.items
+                if x["task_id"] == tid and x["status"] == "active"
+                and all(by.get(d, {}).get("status") == "active" for d in x["deps"])]
+
+    def board(self, tid, kind=None, for_role="", include_pending=False):
+        xs = self.items if include_pending else self._live(tid)
+        return [x for x in xs if x["task_id"] == tid
+                and (not kind or x["kind"] == kind)
+                and (not for_role or not x.get("to") or x["to"] == for_role)]
+
+    def stats(self, tid):
+        return {"total": len(self.items), "active": len(self._live(tid))}
+
+    def pending_of(self, tid, kind=""):
+        return [x for x in self.items if x["task_id"] == tid
+                and x["status"] == "pending" and (not kind or x["kind"] == kind)]
+
+    def consume(self, tid, pid, role):
+        it = next((x for x in self.items if x["id"] == pid), None)
+        if it and role not in it["consumed_by"]:
+            it["consumed_by"].append(role)
+        return {"ok": bool(it)}
+
+    def unconsumed(self, tid, kind="consult", to_role=""):
+        return [x for x in self.board(tid, kind=kind)
+                if x.get("to") == to_role and not x.get("consumed_by")]
+
+    def revoke(self, tid, pid, why=""):
+        it = next((x for x in self.items if x["id"] == pid), None)
+        if it:
+            it["status"] = "revoked"
+        return {"ok": bool(it)}
+
+    def consult(self, tid, a, b, q, why=""):
+        return self.leave(tid, a, "consult", {"question": q, "why": why},
+                          summary=q[:120], needs_approval=True, to_role=b)
+
+    def ask_user(self, tid, role, q, options=None, why=""):
+        return self.leave(tid, role, "ask_user",
+                          {"question": q, "options": options or [], "why": why},
+                          summary=q[:120], needs_approval=True)
+
+    def approve(self, pid):
+        it = next((x for x in self.items if x["id"] == pid), None)
+        if it:
+            it["status"] = "active"
+        return {"ok": bool(it)}
+
+
+_Q30 = [{"k": "a", "q": "这块板做几层？", "opts": ["2层", "4层"]},
+        {"k": "b", "q": "电从哪来？", "opts": ["Type-C", "电池"]}]
+_opt_n = []
+
+
+def _clarify30(msg, model):
+    return {"kind": "ask", "questions": list(_Q30), "dynamic": True,
+            "elapsed_ms": 10, "usage": {"total_tokens": 100, "cost_cny": 0.01}}
+
+
+def _never(*a, **k):
+    raise AssertionError("这个分支不该被调用")
+
+
+def _optimize30(**k):
+    _opt_n.append(1)
+    return {"ok": True, "report": {"suggestions": []},
+            "usage": {}, "elapsed_ms": 1}
+
+
+_p30 = FakePh()
+_wf30 = WorkflowEngine(clarify=_clarify30, ask=_never, audit=_never,
+                       optimize=_optimize30, ph=_p30)
+_r30 = _wf30.run("T30", "我要做LED显示屏")
+ok("四模型都收到：四个角色声明齐全",
+   set(_r30["roles"]) == {"guide", "executor", "checker", "optimizer"},
+   list(_r30["roles"]))
+ok("执行模型挂起等 spec（不假装干活）",
+   _r30["roles"]["executor"]["state"] == "waiting"
+   and _r30["roles"]["executor"]["waiting_for"] == "spec")
+ok("检查模型预审了提问，结果给用户",
+   _r30["state"] == "await_user" and _r30["reply"]["kind"] == "ask")
+ok("留了 questions + precheck 两条信息素（不是聊天记录）",
+   bool(_p30.board("T30", "questions")) and bool(_p30.board("T30", "precheck")))
+ok("没有异常信号时优化模型不花 token",
+   not _opt_n and _r30["roles"]["optimizer"]["state"] == "watching", _opt_n)
+
+# 预审必须真的拦得住：第二轮重复问同样的问题
+_r31 = _wf30.run("T30", "继续问")
+ok("重复提问被检查模型预审抓住",
+   any("重复" in i for i in _r31["reply"]["check"]["issues"]),
+   _r31["reply"]["check"]["issues"])
+ok("预审不过 → 指导模型被要求重问",
+   any("重问" in s.get("stage", "") for s in _r31["stages"]))
+
+# 阶段闸门：缺上游就不许开工
+_g30 = _wf30.gate("EMPTY", "checker.review")
+ok("阶段闸门缺 spec/draft 时拦住", not _g30["ok"])
+ok("闸门说清缺什么（不是笼统报错）", "spec" in _g30["missing"])
+
+# 出稿：检查 pass 才发布，artifact 才登记
+_p32 = FakePh()
+_audited = []
+
+
+def _ask32(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p32.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "# 指导文件\n正文", "elapsed_ms": 20,
+            "usage": {"total_tokens": 200, "cost_cny": 0.02},
+            "pheromone": {"spec": sp["id"]}, "cite": {"ok": True}, "calc": {}}
+
+
+def _audit_pass(md, message, task_id="", **kw):
+    _audited.append(md)
+    return {"ok": True, "report": {"verdict": "pass", "issues": [],
+                                   "summary": "没毛病"},
+            "usage": {}, "elapsed_ms": 5}
+
+
+_wf32 = WorkflowEngine(ask=_ask32, audit=_audit_pass, optimize=_optimize30, ph=_p32)
+_r32 = _wf32.run("T32", "做板", slots={"layers": "2层"})
+ok("出稿必经检查模型（不是直接给用户）", len(_audited) == 1)
+ok("检查 pass 才发布", _r32["state"] == "published"
+   and _r32["reply"]["kind"] == "doc")
+ok("通过后才登记 artifact（执行模型这时才拿到产物）",
+   bool(_p32.board("T32", "artifact")))
+ok("发布时四个模型声明仍在",
+   set(_r32["roles"]) == {"guide", "executor", "checker", "optimizer"})
+
+# 打回：稿子不发布，spec 蒸发，申请跨模型沟通
+_p33 = FakePh()
+
+
+def _ask33(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p33.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "不该发布的草稿", "elapsed_ms": 20,
+            "usage": {}, "pheromone": {"spec": sp["id"]},
+            "cite": {"ok": True}, "calc": {}}
+
+
+def _audit_rework(md, message, task_id="", **kw):
+    return {"ok": True,
+            "report": {"verdict": "rework", "summary": "缺保护",
+                       "issues": [{"severity": "high", "what": "没有输入保护",
+                                   "fix": "加 TVS"}]},
+            "usage": {}, "elapsed_ms": 5}
+
+
+_wf33 = WorkflowEngine(ask=_ask33, audit=_audit_rework, optimize=_optimize30, ph=_p33)
+_r33 = _wf33.run("T33", "做板", slots={"layers": "2层"})
+ok("打回时不发布 md（正文不进用户屏幕）",
+   _r33["state"] == "await_approval" and "md" not in _r33["reply"])
+ok("打回时不登记 artifact", not _p33.board("T33", "artifact"))
+ok("打回时撤销 spec（依赖它的下游蒸发）", not _p33.board("T33", "spec"),
+   [x["id"] + ":" + x["status"] for x in _p33.items if x["kind"] == "spec"])
+ok("打回留下 consult 申请，等用户批准",
+   any(c["kind"] == "consult" for c in _r33["cards"]), _r33["cards"])
+ok("打回是优化模型的监控信号（它会动）",
+   _r33["roles"]["optimizer"]["state"] in ("done", "blocked"))
+
+# 批准沟通 → 下一轮自动重生成，且只消费一次
+_cid = next(c["id"] for c in _r33["cards"] if c["kind"] == "consult")
+_p33.approve(_cid)
+_regen = []
+
+
+def _ask33b(msg, slots, model="", round_no=1, task_id=""):
+    _regen.append(msg)
+    sp = _p33.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "重生成的稿子", "elapsed_ms": 20,
+            "usage": {}, "pheromone": {"spec": sp["id"]},
+            "cite": {"ok": True}, "calc": {}}
+
+
+_wf33b = WorkflowEngine(ask=_ask33b, audit=_audit_pass, optimize=_optimize30, ph=_p33)
+_r34 = _wf33b.run("T33", "继续")
+ok("批准后自动重生成（不再追问）",
+   len(_regen) == 1 and _r34["reply"]["kind"] == "doc", _regen)
+ok("沟通申请被消费，痕迹留着可审计",
+   any("消费" in s.get("stage", "") for s in _r34["stages"]))
+_r35 = _wf33b.run("T33", "再继续")
+ok("不会无限重生成（消费一次就够）", len(_regen) == 1, len(_regen))
+
+# 优化模型主动提请求：有信号才动，且同一张卡不重复弹
+_p36 = FakePh()
+_sug_n = []
+
+
+def _opt36(**k):
+    _sug_n.append(1)
+    return {"ok": True,
+            "report": {"suggestions": [{"priority": "P0", "target": "补知识库",
+                                        "why": "引用失败", "how": "加条目",
+                                        "verify": "重跑引用率≥0.85"}]},
+            "usage": {}, "elapsed_ms": 3}
+
+
+def _ask36(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p36.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "x", "cite": {"ok": False},
+            "calc": {"failed": [{"calc": "unknown"}]},
+            "usage": {}, "pheromone": {"spec": sp["id"]}}
+
+
+_wf36 = WorkflowEngine(ask=_ask36, audit=_audit_pass, optimize=_opt36, ph=_p36)
+_c36a = _wf36.run("T36", "做板", slots={"a": "b"})
+ok("有异常信号时优化模型真的启动", len(_sug_n) == 1, _sug_n)
+ok("主动向用户弹优化请求（不等用户先发现）",
+   any(c["kind"] == "ask_user" and c["from"] == "optimizer"
+       for c in _c36a["cards"]), _c36a["cards"])
+_c36b = _wf36.run("T36", "做板", slots={"a": "b"})
+ok("同一张优化卡不重复弹", len(_p36.pending_of("T36", "ask_user")) == 1)
+
+# 闲聊：四模型都收到，但按职责只有指导模型回话
+_r37 = _wf30.chat("T37", "你好", "chat")
+ok("闲聊也走工作流（四模型都在）",
+   set(_r37["roles"]) == {"guide", "executor", "checker", "optimizer"})
+ok("闲聊时其余三个按职责挂起",
+   all(_r37["roles"][r]["state"] in ("standby", "watching")
+       for r in ("executor", "checker", "optimizer")))
+
+# 执行阶段：指导模型退居二线，执行模型如实报 EDA 未接入
+_r38 = _wf30.run("T38", "继续", mode="exec")
+ok("执行阶段指导模型退居二线", _r38["roles"]["guide"]["state"] == "standby")
+ok("执行模型如实说 EDA 未接入（不假装画板）",
+   "EDA" in _r38["roles"]["executor"]["headline"])
 
 print()
 print("=" * 66)
