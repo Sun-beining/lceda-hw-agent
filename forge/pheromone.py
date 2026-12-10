@@ -136,6 +136,47 @@ def meta(task_id: str) -> Dict[str, Any]:
     return {}
 
 
+def _safe_name(s: str, fallback: str) -> str:
+    """把任务名变成合法的文件夹名（Windows 禁 \\/:*?"<>|）。"""
+    import re as _re
+    out = _re.sub(r'[\\/:*?"<>|\r\n\t]', "_", (s or "").strip())
+    out = out.strip(" .")[:40]
+    return out or fallback
+
+
+def ensure_workspace(task_id: str, title: str = "", root: str = "") -> Dict[str, Any]:
+    """在工作空间里**真的建出任务文件夹**，并写一份 task.json。
+
+    用户实测反馈（2026-12-10）：「选择文件保存位置后，任务创建后也没有在相应的地方生成文件夹」
+    —— 之前 workspace 只是个字符串，什么都没落盘。现在：
+      · 选了文件夹 → 在它下面建 `<任务名>/`，里面放 task.json
+      · 没选      → 建在 `.forge_memory/tasks/<task_id>/`（默认位置，也要能看见）
+    """
+    fallback = task_id
+    name = _safe_name(title, fallback)
+    if root:
+        d = Path(root) / name
+    else:
+        d = ROOT.parent / "tasks" / task_id
+    created = False
+    try:
+        if not d.is_dir():
+            d.mkdir(parents=True, exist_ok=True)
+            created = True
+        tf = d / "task.json"
+        if not tf.is_file():
+            tf.write_text(json.dumps({
+                "task_id": task_id, "title": title or name,
+                "workspace_root": root or "", "created": round(time.time(), 2),
+                "note": "这个文件由铸板 Forge 生成，记录任务元信息；产物会写在同一目录下。",
+            }, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"ok": True, "path": str(d), "created": created,
+                "workspace_root": root or ""}
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:160]),
+                "path": str(d)}
+
+
 def set_workspace(task_id: str, workspace: str) -> Dict[str, Any]:
     items = _load(task_id)
     for it in items:
@@ -144,6 +185,21 @@ def set_workspace(task_id: str, workspace: str) -> Dict[str, Any]:
             _save(task_id, items)
             return {"ok": True, "task_id": task_id, "workspace": workspace}
     return {"ok": False, "error": "这个任务没有 meta"}
+
+
+def del_task(task_id: str) -> Dict[str, Any]:
+    """删任务。**不真删** —— 移到 .forge_memory/trash/，删错了还能捞回来。"""
+    p = _task_path(task_id)
+    if not p.is_file():
+        return {"ok": False, "error": "没有这个任务：%s" % task_id}
+    trash = ROOT.parent / "trash"
+    try:
+        trash.mkdir(parents=True, exist_ok=True)
+        dst = trash / ("%s.%s.jsonl" % (task_id, time.strftime("%m%d%H%M%S")))
+        p.replace(dst)
+        return {"ok": True, "task_id": task_id, "moved_to": str(dst)}
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:150])}
 
 
 def _next_id(task_id: str) -> str:

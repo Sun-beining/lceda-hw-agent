@@ -697,6 +697,46 @@ ok("toggle 能开关工具",
    "kb.search" not in [t["id"] for t in _rg.for_role("guide")])
 _rg.toggle("kb.search", True)
 
+
+print()
+print("=" * 66)
+print("  [21] 任务=文件夹：建目录 / 删除 / 权限")
+print("=" * 66)
+import tempfile as _tf2, pathlib as _pl
+_ws = _pl.Path(_tf2.mkdtemp()) / "myproj"
+_t2 = ph.new_task("", str(_ws), "测试板 A")
+_r = ph.ensure_workspace(_t2, "测试板 A", str(_ws))
+ok("工作空间里真的建出文件夹", _r["ok"] and _pl.Path(_r["path"]).is_dir(), str(_r)[:120])
+ok("文件夹名 = 任务名", _pl.Path(_r["path"]).name == "测试板 A", _pl.Path(_r["path"]).name)
+ok("写了 task.json", (_pl.Path(_r["path"]) / "task.json").is_file())
+ok("task.json 里记了 workspace_root",
+   "myproj" in (_pl.Path(_r["path"]) / "task.json").read_text(encoding="utf-8"))
+# 没给工作空间 → 落到默认目录
+_t3 = ph.new_task("", "", "无工作空间的任务")
+_r3 = ph.ensure_workspace(_t3, "无工作空间的任务", "")
+ok("没给工作空间 → 落到默认目录", _r3["ok"] and _t3 in _r3["path"], _r3["path"])
+# 名字里的非法字符要被替换
+_r4 = ph.ensure_workspace(ph.new_task("", str(_ws), 'a/b:c*d'), 'a/b:c*d', str(_ws))
+ok("非法字符被替换", _r4["ok"] and not any(c in _pl.Path(_r4["path"]).name for c in "/:*"),
+   _pl.Path(_r4["path"]).name)
+# 删任务：移到回收目录，不是真删
+_t5 = ph.new_task("", "", "待删")
+_d5 = ph.del_task(_t5)
+ok("删任务 → 移到回收目录", _d5["ok"] and _t5 not in ph.tasks(), str(_d5)[:100])
+ok("回收文件真的存在", _pl.Path(_d5["moved_to"]).is_file())
+ok("删不存在的任务 → 报错", ph.del_task("T-nope")["ok"] is False)
+
+print()
+print("=" * 66)
+print("  [22] 本地操作权限：默认全关")
+print("=" * 66)
+_p = sv.set_perms(local_fs=False, shell=False)
+ok("默认全关", _p["perms"]["local_fs"] is False and _p["perms"]["shell"] is False, _p)
+_p2 = sv.set_perms(local_fs=True)
+ok("能单独开文件权限", _p2["perms"]["local_fs"] is True and _p2["perms"]["shell"] is False)
+ok("get_perms 读回一致", sv.get_perms()["local_fs"] is True)
+sv.set_perms(local_fs=False, shell=False)
+
 print()
 print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))

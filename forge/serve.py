@@ -239,6 +239,10 @@ def pick_folder(prompt: str = "选择工作空间") -> Dict[str, Any]:
       这就是"是个软件不是网页"的一个具体差别。
     """
     ps = (
+        # ★ 中文 Windows 的控制台默认 GBK，直接输出会变成乱码路径。
+        #   先把 PS 的输出编码强制成 UTF-8，再从字节层解码（下面还有 GBK 回退）。
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
+        "$OutputEncoding = [System.Text.Encoding]::UTF8;"
         "Add-Type -AssemblyName System.Windows.Forms | Out-Null;"
         "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
         "$d.Description = '%s';"
@@ -248,17 +252,70 @@ def pick_folder(prompt: str = "选择工作空间") -> Dict[str, Any]:
     exe = "pwsh" if shutil.which("pwsh") else "powershell"
     try:
         r = subprocess.run([exe, "-NoProfile", "-STA", "-Command", ps],
-                           capture_output=True, timeout=180, text=True,
-                           encoding="utf-8", errors="replace")
-        out = (r.stdout or "").strip().splitlines()
-        path = out[-1].strip() if out else ""
-        if not path:
-            return {"ok": False, "error": "没选（或对话框被关掉）"}
+                           capture_output=True, timeout=180)
+        raw = r.stdout or b""
+        text = ""
+        for enc in ("utf-8", "gbk", "cp936", "mbcs"):
+            try:
+                text = raw.decode(enc)
+                break
+            except Exception:                             # noqa: BLE001
+                continue
+        lines = [x.strip() for x in text.strip().splitlines() if x.strip()]
+        path = lines[-1] if lines else ""
+        if not path or "\ufffd" in path:
+            return {"ok": False, "error": "读到的路径含乱码，请手动粘贴路径"}
         return {"ok": True, "path": path}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "对话框超时（180s）"}
     except Exception as e:                                # noqa: BLE001
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+
+def open_folder(path: str) -> Dict[str, Any]:
+    """在资源管理器里打开这个文件夹（本机工具才有的动作）。"""
+    if not path:
+        return {"ok": False, "error": "这个任务还没设工作空间"}
+    p = Path(path)
+    if not p.is_dir():
+        return {"ok": False, "error": "文件夹不存在：%s" % path}
+    try:
+        os.startfile(str(p))                              # Windows
+        return {"ok": True, "path": str(p)}
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+
+
+# ── 本地操作权限（用户要求：允许 agent 操作本地电脑，但必须用户授权）──
+PERMS: Dict[str, Any] = {"local_fs": False, "shell": False}
+
+
+def _perms_path() -> Path:
+    return memory.ROOT / "permissions.json"
+
+
+def get_perms() -> Dict[str, Any]:
+    p = _perms_path()
+    if p.is_file():
+        try:
+            PERMS.update(json.loads(p.read_text(encoding="utf-8")) or {})
+        except Exception:                                 # noqa: BLE001
+            pass
+    return dict(PERMS)
+
+
+def set_perms(local_fs=None, shell=None) -> Dict[str, Any]:
+    if local_fs is not None:
+        PERMS["local_fs"] = bool(local_fs)
+    if shell is not None:
+        PERMS["shell"] = bool(shell)
+    try:
+        p = _perms_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(PERMS, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:                                # noqa: BLE001
+        return {"ok": False, "error": str(e)[:150]}
+    return {"ok": True, "perms": dict(PERMS)}
 
 
 def log_for(task_id: str) -> Dict[str, Any]:
@@ -2111,6 +2168,8 @@ class Handler(BaseHTTPRequestHandler):
                              "随请求发给本地服务，服务端**不落盘**；"
                              "关掉页面/清缓存就没了。",
             })
+        elif p == "/api/perms":
+            self._json(get_perms())
         elif p == "/api/log":
             q = self.path.split("?", 1)[1] if "?" in self.path else ""
             tid = ""
@@ -2133,7 +2192,8 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/tools/draft", "/api/tools/install", "/api/cycle",
                          "/api/pheromone/approve", "/api/pheromone/consult",
                          "/api/pheromone/reply", "/api/pheromone/revoke",
-                         "/api/tasks/new", "/api/tasks/workspace", "/api/pickfolder", "/api/pickfolder",
+                         "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
+                         "/api/tasks/open", "/api/pickfolder", "/api/perms", "/api/pickfolder",
                          "/api/registry/upsert",
                          "/api/registry/toggle", "/api/registry/probe", "/api/keytest",
                          "/api/watch/start", "/api/watch/stop", "/api/watch/report"):
@@ -2155,7 +2215,8 @@ class Handler(BaseHTTPRequestHandler):
         _NO_MSG = ("/api/optimize", "/api/pref", "/api/tools/draft", "/api/tools/install",
                    "/api/pheromone/approve", "/api/pheromone/consult",
                    "/api/pheromone/reply", "/api/pheromone/revoke",
-                   "/api/tasks/new", "/api/tasks/workspace", "/api/pickfolder",
+                   "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
+                   "/api/tasks/open", "/api/pickfolder", "/api/perms",
                    "/api/registry/upsert", "/api/registry/toggle", "/api/registry/probe",
                    "/api/keytest",
                    "/api/watch/start", "/api/watch/stop", "/api/watch/report")
@@ -2200,12 +2261,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(pick_folder(body.get("prompt") or "选择工作空间"))
                 return
             if route == "/api/tasks/new":
-                # 新建任务：标题 + 工作空间（文件夹）
-                tid = pheromone.new_task(body.get("requirement") or "",
-                                         body.get("workspace") or "",
-                                         body.get("title") or "")
+                # 新建任务：标题 + 工作空间（文件夹）→ **真的建出文件夹**
+                _title = body.get("title") or body.get("requirement") or ""
+                _root = body.get("workspace") or ""
+                tid = pheromone.new_task(body.get("requirement") or "", _root, _title)
+                ws = pheromone.ensure_workspace(tid, _title, _root)
+                if ws.get("ok"):
+                    pheromone.set_workspace(tid, ws["path"])
                 self._json({"ok": True, "task_id": tid,
-                            "meta": pheromone.meta(tid)})
+                            "meta": pheromone.meta(tid),
+                            "workspace": ws})
+                return
+            if route == "/api/tasks/del":
+                self._json(pheromone.del_task(body.get("task") or ""))
+                return
+            if route == "/api/tasks/open":
+                _p = pheromone.meta(body.get("task") or "").get("workspace") or ""
+                self._json(open_folder(_p))
+                return
+            if route == "/api/perms":
+                self._json(set_perms(body.get("local_fs"), body.get("shell")))
                 return
             if route == "/api/tasks/workspace":
                 self._json(pheromone.set_workspace(body.get("task") or "",

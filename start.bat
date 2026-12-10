@@ -19,6 +19,10 @@ curl -s -m 2 "%URL%api/health" >nul 2>&1
 if not errorlevel 1 (
   echo [ok] server already running, opening browser...
   start "" "%URL%"
+  echo.
+  echo Done. You can close this window.
+  rem keep the window open so double-click users can read it
+  pause
   exit /b 0
 )
 

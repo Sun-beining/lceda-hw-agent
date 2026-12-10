@@ -1,0 +1,46 @@
+fix: 用户测试反馈的 8 个问题（A2/A6/B2/B4/B6/B8 + 路径乱码）
+
+## A2 双击 start.bat 一闪而过
+`exit /b 0` 直接关窗，用户什么都看不到。加 pause + "Done. You can close this window."
+
+## A6 窄屏点 ▤ 打不开产物栏
+`@media(max-width:1180px){.art{display:none}}` 强制隐藏，点按钮无效。
+改成窄屏时点 ▤ → 全屏浮层（position:fixed + 遮罩），点空白处关闭。
+
+## B2 三个问题
+1. 没选工作空间 → 现在明确落到 .forge_memory/tasks/<task_id>/（默认目录也可见）
+2. 没有删除选项 → /api/tasks/del：移到 .forge_memory/trash/，不真删
+3. 选了文件夹却没生成文件夹 → pheromone.ensure_workspace()：
+   在工作空间里建 <任务名>/，写一份 task.json（记 task_id / workspace_root）
+   实测：E:\IAR PROJECTS\_forge_ws\测试板 A\task.json 真的建出来了
+
+## B4 三件事
+1. hover 没显示路径 → 任务项加 title（标题 + 路径 + "右键：更多"）
+2. 右键弹出浏览器菜单 → 自定义右键菜单：在资源管理器里打开 / 切到 / 复制任务号 / 删除
+3. 新要求：第二栏 = 工作空间 + 云任务
+   - 按 workspace 分组，details 可折叠，组头显示路径和任务数
+   - 云任务占位，标注"未接入"
+   - 本地操作权限：工具弹窗顶部两个开关（读写文件 / 执行命令），默认全关，
+     存 .forge_memory/permissions.json
+
+## B6 三个问题
+1. 切任务后产物不更新 → 根因是 TAB 还停在"日志"，切过去右栏显示的是日志。
+   现在切任务强制回到"全文"并同步页签高亮。
+2. 「先别动我做个测试」被当成需求 → 加意图拦截：
+   短句 + 含"别动/先别/等一下/测试"等 → 直接回「好的，我不动手」，不跑管线、不建任务。
+3. 切走再回来追问选项没了 → 追问卡持久化到 forge_ask:<task_id>，
+   切回来重建成可点选的卡片，并恢复之前勾过的选项。
+
+## B8 弹窗关不掉
+× 太淡（透明背景 + muted 色），而且 860px 宽几乎占满屏幕、遮罩没多少可点。
+- × 改成 30x30 带边框按钮，hover 有反馈
+- 底部加「关闭」按钮
+- 遮罩判断从 e.target===m 改成 !e.target.closest('.modal-box')
+- Esc 同时关确认弹窗
+
+## 顺手抓到：选文件夹返回乱码路径
+中文 Windows 控制台默认 GBK，脚本输出按 UTF-8 解码 →
+C:\Users\???????\Desktop（乱码）。修：脚本里强制输出编码为 UTF8，
+Python 侧按 utf-8→gbk→cp936 回退解码，含 U+FFFD 直接报"请手动粘贴路径"。
+
+测试 184 → 196 条
