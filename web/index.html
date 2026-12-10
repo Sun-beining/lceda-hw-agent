@@ -1993,6 +1993,7 @@ async function apiAsk(message, slots, model, round) {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(withConn({
       message, slots: slots || {}, model: model || "", task: CUR_TASK,
+      awaiting: !!document.querySelector(".ask"),
       round: round || 1,
       thinking: !!(document.getElementById("think") || {}).checked
     }))
@@ -2294,20 +2295,6 @@ async function generate(req) {
   input.value = "";                       // ★ bug 修复：发送后立刻清空输入框
   input.style.height = "auto";
 
-  // ★ 意图拦截：闲聊 / 否定指令不该跑完整管线
-  //   实测反馈 B6：「先别动我做个测试」被当成需求，追问了一堆 —— 明显不对
-  const HOLD = /(先别|别动|先不要|等一下|等等|稍等|暂停|停下|别急|先停)/;
-  const GREET = /^(你好|您好|hi|hello|在吗|在不在|测试一下|测试|test|谢谢|好的|ok|收到)[\s!！。.，,]*$/i;
-  if (req.length <= 30 && (HOLD.test(req) || GREET.test(req))) {
-    const t0 = addMsg("forge", "");
-    const b0 = t0.querySelector(".bubble");
-    b0.innerHTML = `<p>好的，我不动手。</p>
-      <p class="hint">要开始时，直接说需求（如「做一个 5V 转 3.3V 的 LDO 板」），
-      或者点左上「＋」新建一个任务。</p>`;
-    pushHist("forge", "好的，我不动手。");
-    send.disabled = false;
-    return;
-  }
   const t = addMsg("forge", "");
   const bubble = t.querySelector(".bubble");
   const tk = ticker(_role === "guide"
@@ -2352,6 +2339,17 @@ async function generate(req) {
       const mdl = (document.getElementById("model") || {}).value || "";
       const d = await apiClarify(req, mdl);
       tk.stop();
+      if (d.kind === "reply") {
+        // ★ 模型自己判断这句话不用干活 —— 直接把它的话显示出来
+        noteTask(d);
+        bubble.innerHTML = `<p style="white-space:pre-wrap">${esc(d.reply || "")}</p>`
+          + (d.route ? `<p class="hint">判断：${esc(d.route.intent)}${d.route.why ? " · " + esc(d.route.why) : ""}</p>` : "")
+          + `<div class="meta">${d.model ? "模型 " + esc(d.model) + " · " : ""}${
+              (d.usage && d.usage.total_tokens) ? d.usage.total_tokens + " tokens" : ""}</div>`;
+        pushHist("forge", d.reply || "");
+        send.disabled = false;
+        return;
+      }
       if (d.kind === "ask" && d.questions && d.questions.length) {
         pushHist("forge", "追问 " + d.questions.length + " 条：" + d.questions.map(q => q.q).join("；"));
         // ★ fallback 分支也返回 kind="ask"，所以告警必须放在这里 ——

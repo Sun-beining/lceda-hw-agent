@@ -366,6 +366,96 @@ def log_for(task_id: str) -> Dict[str, Any]:
                         for x in items if x["status"] == "pending"]}
 
 
+ROUTE_SYSTEM = """你是这个硬件设计 agent 的「前台」。判断用户这句话属于哪一类，只输出 JSON。
+
+你会看到上下文：当前有没有任务、上一轮是不是在等用户回答参数。
+
+分类（五选一）：
+- "answer"  在回答我们刚问的参数（通常是简短选项、数值、"按你建议"）
+- "task"    描述了一个要做的硬件，或要求继续/修改某个设计
+- "chat"    打招呼、闲聊、测试、让你等一下、道谢、跟硬件设计无关
+- "meta"    问你是谁、能干什么、刚才为什么那样做、怎么用
+- "unclear" 像要做事，但信息不足以判断做什么
+
+reply 规则：
+- "answer" / "task" → 空字符串（什么都别说，直接去干活）
+- "chat" / "meta" / "unclear" → 给一句自然的回复，1~3 句，不要客套话
+  · chat 且是"等一下/别动" → 确认你不动，并说清怎么开始
+  · meta → 直接回答，别绕圈子
+  · unclear → 问一句最关键的澄清问题
+
+只输出：
+{"intent":"answer|task|chat|meta|unclear","reply":"...","why":"一句理由"}"""
+
+
+def route_intent(message: str, has_task: bool = False, awaiting: bool = False,
+                 model: str = "") -> Dict[str, Any]:
+    """**让模型判断这句话要不要干活** —— 不是正则。
+
+    ★ 2026-12-10 用户点破：「人家的 agent 都能合理理解意图，怎么咱这个我随便发一句
+      还需要后端预设模板进行意图拦截啊？」—— 他说得对，`if 正则` 判意图就是架子。
+
+    这里多花一次极小的调用（约 200~400 tokens ≈ ¥0.0004），换掉所有正则：
+      · answer / task  → 交给管线
+      · chat / meta / unclear → 直接用模型给的 reply 回话，不建任务、不跑管线
+
+    失败兜底：当成 task（宁可多干一步，也不要因为判断失败把用户的话吞了）。
+    """
+    ctx = "上下文：当前任务=%s；上一轮在等用户回答参数=%s" % (
+        "有" if has_task else "无", "是" if awaiting else "否")
+    out, used, err = _llm(ROUTE_SYSTEM, ctx + "\n\n用户说：" + (message or "")[:1500],
+                          timeout=60, model=model, thinking=False, max_tokens=400)
+    if err:
+        return {"intent": "task", "reply": "", "model": used, "error": err}
+    d = _parse_json_loose(out) or {}
+    intent = str(d.get("intent") or "task").strip().lower()
+    if intent not in ("answer", "task", "chat", "meta", "unclear"):
+        intent = "task"
+    reply = str(d.get("reply") or "").strip()
+    if intent in ("chat", "meta", "unclear") and not reply:
+        reply = "我在。说说你要做什么板子，或者点左上 ＋ 新建一个任务。"
+    return {"intent": intent, "reply": reply, "why": str(d.get("why") or "")[:120],
+            "model": used, "usage": _total_usage()}
+
+
+def chat_with_role(role: str, message: str, slots: Optional[Dict] = None,
+                   model: str = "", task_id: str = "") -> Dict:
+    """对话框里选了哪个角色，就走哪条路。
+
+    用户要求：「我需要在对话框内可以选择跟哪一个模型对话」。
+    这不是"换个 prompt"——**每个角色的输入契约不同**：
+      · 指导模型：要需求（人话）
+      · 检查模型：要**待审的文件**（你贴一段文档进去）
+      · 优化模型：不看你的话，看运行数据
+      · 执行模型：还没接
+    所以这里必须按角色分流，而不是把同一句话塞给四个模型。
+    """
+    role = role or "guide"
+    if role == "executor":
+        return {"ok": False, "kind": "reply", "role": role,
+                "reply": "执行模型还没接入 —— 它要能真的画图/布线/跑 EDA，不是聊天。"
+                         "现在它只接收指导文件当产物登记（见日志页）。",
+                "elapsed_ms": 0}
+    if role == "checker":
+        if len((message or "").strip()) < 40:
+            return {"ok": False, "kind": "reply", "role": role,
+                    "reply": "检查模型要看**待审的文件**。把文档正文贴进来（至少几十字），"
+                             "它才能挑毛病 —— 跟它聊天没意义，它是审判者不是顾问。",
+                    "elapsed_ms": 0}
+        r = audit(message, "（用户直接提交的文档，需求未知）", model=model, task_id=task_id)
+        r["role"] = role
+        r["kind"] = "audit"
+        return r
+    if role == "optimizer":
+        r = optimize(12, model=model, task_id=task_id)
+        r["role"] = role
+        r["kind"] = "optimize"
+        return r
+    r = ask(message, slots or {}, model=model, task_id=task_id)
+    r["role"] = "guide"
+    return r
+
+
 def watch_tick(now: Optional[float] = None) -> List[Dict[str, Any]]:
     """跑一轮检查。命中规则就记一条告警（带冷却，避免刷屏）。"""
     now = now or time.time()
@@ -2368,6 +2458,18 @@ class Handler(BaseHTTPRequestHandler):
                                           body.get("slots") or {}, mdl,
                                           body.get("task") or ""))
             else:
+                # ★★ 先让模型判断"这句话要不要干活" —— 不用正则
+                if not body.get("skip_route"):
+                    _r = route_intent(msg, has_task=bool(body.get("task")),
+                               awaiting=bool(body.get("awaiting")), model=mdl)
+                    if _r["intent"] in ("chat", "meta", "unclear"):
+                        self._json({"kind": "reply", "intent": _r["intent"],
+                                    "reply": _r["reply"], "model": _r.get("model", ""),
+                                    "usage": _r.get("usage") or {},
+                                    "route": {"intent": _r["intent"],
+                                              "why": _r.get("why", "")},
+                                    "elapsed_ms": 0})
+                        return
                 self._json(ask(msg, body.get("slots") or {}, mdl,
                                thinking=bool(body.get("thinking")),
                                round_no=int(body.get("round") or 1),

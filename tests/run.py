@@ -737,6 +737,49 @@ ok("能单独开文件权限", _p2["perms"]["local_fs"] is True and _p2["perms"]
 ok("get_perms 读回一致", sv.get_perms()["local_fs"] is True)
 sv.set_perms(local_fs=False, shell=False)
 
+
+print()
+print("=" * 66)
+print("  [23] 意图判断交给模型（不是正则）")
+print("=" * 66)
+# 打桩：不让它真调 API
+_orig_llm = sv._llm
+def _stub_llm(payload):
+    sv._llm = lambda *a, **k: (payload, "stub", "")
+try:
+    _stub_llm('{"intent":"chat","reply":"好，我不动。","why":"用户在测试"}')
+    _r = sv.route_intent("先别动我做个测试")
+    ok("chat 意图被识别", _r["intent"] == "chat", _r["intent"])
+    ok("chat 会带一句自然回复", "不动" in _r["reply"], _r["reply"][:40])
+
+    _stub_llm('{"intent":"task","reply":"","why":"描述了硬件"}')
+    _r2 = sv.route_intent("做一个 LDO 板")
+    ok("task 意图 → 不给回复（直接去干活）", _r2["intent"] == "task" and _r2["reply"] == "")
+
+    _stub_llm('{"intent":"unclear","reply":"做什么用的板子？","why":"信息不足"}')
+    _r3 = sv.route_intent("帮我弄个板子")
+    ok("unclear → 反问澄清", _r3["intent"] == "unclear" and "板子" in _r3["reply"])
+
+    # 阴：模型给了没见过的 intent → 回落 task（不许把话吞了）
+    _stub_llm('{"intent":"随便乱写","reply":"x"}')
+    ok("未知 intent → 回落 task", sv.route_intent("做板子")["intent"] == "task")
+
+    # 阴：模型挂了 → 回落 task，不吞用户的话
+    sv._llm = lambda *a, **k: ("", "", "HTTP 500")
+    _r4 = sv.route_intent("做板子")
+    ok("模型失败 → 回落 task（不吞话）", _r4["intent"] == "task" and "error" in _r4)
+
+    # 阴：chat 但 reply 是空的 → 给兜底回复，不显示空白
+    _stub_llm('{"intent":"chat","reply":""}')
+    ok("chat 但没给回复 → 有兜底话术", len(sv.route_intent("嗯")["reply"]) > 5)
+finally:
+    sv._llm = _orig_llm
+
+# 确认没有正则残留
+import inspect as _ins
+_src = _ins.getsource(sv.route_intent)
+ok("route_intent 里没有正则匹配", "re." not in _src and "match(" not in _src)
+
 print()
 print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
