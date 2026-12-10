@@ -1489,6 +1489,94 @@ sv.set_session("", "", "")
 
 print()
 print("=" * 66)
+print("  [33] Debug 复现：机器判据优先 / 追问救援 / 会话不撒谎")
+print("=" * 66)
+
+# ① cite.ok=False + 带单位数字但计算器 0 次 ⇒ 必须否决模型 pass
+_p50 = FakePh()
+
+
+def _ask50(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p50.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "走线宽 0.3mm，电流 300mA",  # 有单位数字
+            "cite": {"ok": False, "ratio": 0.27},
+            "calc": {"executed": [], "failed": []},
+            "usage": {}, "pheromone": {"spec": sp["id"]}}
+
+
+_wf50 = WorkflowEngine(ask=_ask50, audit=_audit_pass, optimize=_optimize30, ph=_p50)
+_r50 = _wf50.run("T50", "做板", slots={"a": "b"})
+_rep50 = (_r50.get("reply") or {}).get("check") or {}
+ok("引用闸门未过时机器判据否决模型 pass",
+   _r50["state"] == "await_approval" and _rep50.get("verdict") == "rework",
+   (_r50["state"], _rep50.get("verdict")))
+ok("硬闸门说明写进审查意见（可追溯）",
+   any("引用闸门" in str(i.get("what")) for i in (_rep50.get("issues") or [])),
+   _rep50.get("issues"))
+ok("假 pass 时不登记 artifact（稿子不发布）", not _p50.board("T50", "artifact"))
+
+# ② cite 通过且无裸数字 ⇒ 仍按模型 pass 发布（阳对照，防止一刀切）
+_p51 = FakePh()
+
+
+def _ask51(msg, slots, model="", round_no=1, task_id=""):
+    sp = _p51.leave(task_id, "guide", "spec", {"specs": slots}, summary="spec")
+    return {"kind": "doc", "md": "按 [K-ELEC-003] 做去耦，走线见计算器结果。",
+            "cite": {"ok": True, "ratio": 0.95},
+            "calc": {"executed": [{"calc": "x"}], "failed": []},
+            "usage": {}, "pheromone": {"spec": sp["id"]}}
+
+
+_wf51 = WorkflowEngine(ask=_ask51, audit=_audit_pass, optimize=_optimize30, ph=_p51)
+_r51 = _wf51.run("T51", "做板", slots={"a": "b"})
+ok("真 pass 仍可发布（阳对照）",
+   _r51["state"] == "published" and bool(_p51.board("T51", "artifact")),
+   _r51["state"])
+
+# ③ 模型输出 Markdown 散文 ⇒ 救援出动态追问，不掉兜底
+_markdown_answer = """做 LED 显示屏前要确认几个关键点。
+1. 屏体尺寸是多少？
+2. 像素间距选 P2.5 还是 P4？
+3. 供电方式用 Type-C 可以吗？
+"""
+_rescued = sv._rescue_questions(_markdown_answer)
+ok("散文里救出真实问句（不让模板冒充理解）",
+   len(_rescued) >= 2 and all(q.get("q") for q in _rescued),
+   [q.get("q") for q in _rescued])
+ok("救出的追问带选项（用户能点）",
+   all(len(q.get("opts") or []) >= 2 for q in _rescued), _rescued)
+ok("纯散文无问句时不硬造（返回空走兜底）",
+   sv._rescue_questions("这是一段完全没有问题的说明文字。") == [])
+
+# ④ 0 条优化建议不写进用户可见内容
+ok("空优化建议不进聊天记录",
+   sv._content_of("optimize", {"ok": True, "report": {"suggestions": [],
+                                                       "summary": "无建议"}}) == "")
+ok("有优化建议仍会显示",
+   "优化建议 1 条" in sv._content_of(
+       "optimize", {"ok": True, "report": {"suggestions": [{"priority": "P0"}],
+                                           "summary": "x"}}))
+
+# ⑤ 撤回 surface 用 replace，不删原始事件
+_tmp8 = _pl4.Path(_tf6.mkdtemp())
+SS.INDEX = _tmp8 / "index.json"
+SS.WS_ROOT = _tmp8 / "workspaces"
+_w8 = SS.ensure_workspace("E:/Proj/Shadow", "S")
+_s8 = SS.new_session("E:/Proj/Shadow", "S", session_id="T-SHADOW")
+SS.append_event("T-SHADOW", "user/message", {"content": "原话"},
+                surface=True, wid=_w8["id"])
+e2 = SS.append_event("T-SHADOW", "assistant/message", {"content": "旧追问"},
+                     role="guide", surface=True, wid=_w8["id"])
+_sh = SS.shadow_surface("T-SHADOW", [e2["seq"]], "预审未过", wid=_w8["id"])
+ok("撤回 surface 写的是 replace 事件", _sh.get("ok") and _sh.get("shadowed"))
+ok("撤回后聊天记录看不到旧追问",
+   all("旧追问" not in m["content"] for m in SS.rebuild_context(
+       "T-SHADOW", "guide", wid=_w8["id"])))
+ok("原始事件仍保留（不可变）",
+   len(SS.load_events("T-SHADOW", wid=_w8["id"])) == 3)
+
+print()
+print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
 print("=" * 66)
 sys.exit(0 if fail_n == 0 else 1)

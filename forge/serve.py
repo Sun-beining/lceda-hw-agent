@@ -975,6 +975,49 @@ CLARIFY_SYSTEM = """你是硬件设计的「指导模型」，现在处在 S1 �
 """
 
 
+def _rescue_questions(text: str) -> List[Dict]:
+    """模型没吐 JSON 而是 Markdown 散文时，从正文里抽出问句救回动态追问。
+
+    ★ 不编内容：只取文本里真实出现的问句，选项从同一行/下一行的候选抽；
+      抽不够 2 条就返回空，让调用方老实走兜底并标 fallback。
+    """
+    qs: List[Dict] = []
+    seen = set()
+    lines = (text or "").splitlines()
+    for i, raw in enumerate(lines):
+        line = re.sub(r"^[\s\-*#>\d.、)+（(]+", "", raw).strip()
+        line = re.sub(r"\*\*|`", "", line).strip()
+        if not line or line in seen:
+            continue
+        if not re.search(r"[？?]|吗|什么|多少|哪|怎么|如何|是否|有没有", line):
+            continue
+        if len(line) < 6 or len(line) > 120:
+            continue
+        seen.add(line)
+        opts: List[str] = []
+        # 同一行的选项：A / B / C 或 ①②③ 或 逗号分隔的短片段
+        for part in re.split(r"[/／|｜]", line):
+            p = part.strip()
+            if 1 < len(p) <= 24 and p not in (line,):
+                opts.append(p)
+        if len(opts) < 2:
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            for part in re.split(r"[/／|｜,，、]", nxt):
+                p = re.sub(r"^[\s\-*#>\d.、)+（(]+", "", part).strip()
+                if 1 < len(p) <= 24:
+                    opts.append(p)
+        if len(opts) < 2:
+            opts = ["按推荐定", "还没定"]
+        qs.append({"key": "q%d" % len(qs), "q": line[:80],
+                   "why": "从模型原文抽出（未输出 JSON）",
+                   "impact": "不确认会影响选型与计算",
+                   "ref": "模型原文，无标准化引用",
+                   "opts": opts[:4]})
+        if len(qs) >= 20:
+            break
+    return qs
+
+
 def _close_json(s: str) -> str:
     """把被截断的 JSON 补成合法：闭合字符串、丢掉末尾半截字段、补齐括号。"""
     stack: List[str] = []
@@ -1085,6 +1128,24 @@ def clarify(message: str, model: str = "") -> Dict:
         why += " ｜ 重试后：解析出 %d 条" % len(qs2)
     else:
         why += " ｜ 重试失败：%s" % err2
+
+    # ★ 结构化救援（2026-12-10 实测踩到）：模型两次都输出 Markdown 散文而非 JSON，
+    #   于是掉进内置兜底清单 —— 用户看到的"追问"不是模型理解的，是模板。
+    #   这里先把散文里的问句抽出来当问题，只有连问句都抽不到才真兜底。
+    rescue = _rescue_questions(md2 or md or "")
+    if _ok(rescue):
+        try:
+            memory.append("guide", "requirement", message[:60], message)
+        except Exception:                                   # noqa: BLE001
+            pass
+        _u = _total_usage()
+        _record("clarify", int((time.time() - t0) * 1000), True,
+                _u.get("total_tokens") or 0, _u.get("cost_cny") or 0.0,
+                model=used2 or used, headline="从模型散文里救出 %d 问" % len(rescue))
+        return {"kind": "ask", "questions": rescue, "dynamic": True,
+                "fallback": False, "rescued": True, "llm_error": why,
+                "model": used2 or used, "usage": _u, "calls": list(CALLS),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
 
     return {"kind": "ask", "questions": _slot_fallback(message), "dynamic": False,
             "fallback": True, "llm_error": why, "model": used,
@@ -1691,6 +1752,14 @@ def observe(task_id: str, role: str, model: str = "", trigger: str = "") -> Dict
         pheromone.leave(task_id, role, "observation", rep,
                         summary="%s 旁听：%s" % (role, rep["summary"][:80]),
                         confidence=0.8)
+        # ★ 旁听也要进会话日志（log-only），否则聊天记录里看不到它干过活
+        _c = cur_session()
+        if _c["sid"]:
+            session_store.append_event(
+                _c["sid"], "model/step",
+                {"action": "observe:" + (trigger or ""),
+                 "thinking": rep["summary"][:300], "findings": rep["findings"]},
+                role=role, wid=_c["wid"])
         memory.append(role, "observation", "旁听报告",
                       "%s｜%s" % (trigger[:40], rep["summary"][:200]),
                       tags=[f["severity"] for f in rep["findings"]][:4],
@@ -1771,8 +1840,12 @@ def _content_of(kind: str, r: Dict) -> str:
         return "审查 %s：%s" % (p.get("verdict", "?"), p.get("summary", ""))
     if kind == "optimize":
         p = r.get("report") or {}
-        return "优化建议 %d 条：%s" % (len(p.get("suggestions") or []),
-                                    p.get("summary", ""))
+        sug = p.get("suggestions") or []
+        # ★ 0 条建议不进 surface：聊天记录里出现"优化建议 0 条："是噪声，
+        #   用户会以为优化模型在刷存在感。旁听报告仍写 model/step，可审计。
+        if not sug:
+            return ""
+        return "优化建议 %d 条：%s" % (len(sug), p.get("summary", ""))
     return str(r)[:500]
 
 
@@ -1847,6 +1920,8 @@ _WF = workflow.WorkflowEngine(
         context_for(role, task_id, query),
     publish_check=lambda task_id, content_kind, content, model="":
         publish_check(task_id, content_kind, content, model=model),
+    shadow_surface=lambda sid, seqs, reason: session_store.shadow_surface(
+        sid, seqs, reason),
     ph=pheromone,
     record=_record,
 )
@@ -1864,9 +1939,18 @@ def run_round(task_id: str, message: str, slots: Optional[Dict] = None,
     info = _resolve_workspace(task_id, workspace)
     sess = session_store.new_session(info["path"], session_id=task_id or "")
     sid, wid = sess["session"], sess["workspace"]
+    # ★ 用户第二轮实际动作是"确认这些参数并出稿"，不是又发了一遍原需求。
+    #   把 slots 拼进 user/message，聊天记录才忠于用户操作（DSH：日志是唯一真相源）。
+    _user_text = str(message or "")
+    if slots:
+        _confirmed = "；".join("%s=%s" % (k, v) for k, v in slots.items()
+                              if not str(k).startswith("_"))[:600]
+        if _confirmed:
+            _user_text = ("%s\n【我确认的参数】%s\n请据此出终稿。"
+                          % (_user_text, _confirmed))
     session_store.append_event(
         sid, "user/message",
-        {"content": message, "source": "user", "slots": slots or {},
+        {"content": _user_text, "source": "user", "slots": slots or {},
          "round": round_no},
         surface=True, wid=wid)
     set_session(sid, wid, "guide")

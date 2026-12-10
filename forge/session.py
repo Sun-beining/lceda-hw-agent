@@ -288,6 +288,27 @@ def context_size(session_id: str, role: str = "", wid: str = "") -> Dict[str, An
             "note": "粗略估算，非官方 tokenizer"}
 
 
+def shadow_surface(session_id: str, seqs: List[int], reason: str,
+                   wid: str = "") -> Dict[str, Any]:
+    """撤回若干 surface 节点（信息素 revoke 时同步调用）。
+
+    ★ 不删事件、不重写历史 —— 追加一条带 replace 的 user/message 遮蔽它们。
+      这样聊天记录里不会留着"已经被检查模型退回的追问"。
+    """
+    nodes = project_surface(session_id, wid=wid)
+    hit = [n["seq"] for n in nodes if n["seq"] in set(seqs)]
+    if not hit:
+        return {"ok": False, "error": "没有匹配的 surface 节点"}
+    ev = append_event(
+        session_id, "user/message",
+        {"content": "【已撤回 %d 条旧内容】%s" % (len(hit), reason[:200]),
+         "source": "shadow"},
+        surface=True,
+        surface_op={"op": "replace", "startSeq": min(hit), "endSeq": max(hit)},
+        source_seqs=hit, wid=wid)
+    return {"ok": True, "shadowed": hit, "replacementSeq": ev["seq"]}
+
+
 def write_compaction(session_id: str, summary: str, model: str = "",
                      usage: Optional[Dict] = None, wid: str = "") -> Dict[str, Any]:
     """压缩：日志事件四连 + 一条 replace 的 user/message 遮蔽旧 surface。"""

@@ -105,6 +105,7 @@ class WorkflowEngine:
                  observe: Optional[Callable] = None,
                  context_for: Optional[Callable] = None,
                  publish_check: Optional[Callable] = None,
+                 shadow_surface: Optional[Callable] = None,
                  ph: Any = None, record: Optional[Callable] = None,
                  max_question_retry: int = 1, max_rework: int = 2,
                  now: Optional[Callable] = None):
@@ -117,6 +118,7 @@ class WorkflowEngine:
         self._observe = observe
         self._context_for = context_for
         self._publish_check = publish_check
+        self._shadow_surface = shadow_surface
         self.ph = ph or pheromone
         self._record = record
         self.max_question_retry = max_question_retry
@@ -428,6 +430,14 @@ class WorkflowEngine:
                 retry_qs = self._reask(message, pre["issues"], model, guide_res)
                 if retry_qs:
                     self.ph.revoke(task_id, gq["id"], "检查模型预审未通过")
+                    # ★ 同步遮蔽会话里那条被退回的追问（聊天记录不撒谎）
+                    if self._shadow_surface:
+                        try:
+                            self._shadow_surface(
+                                task_id, [gq.get("seq")] if gq.get("seq") else [],
+                                "检查模型预审未通过")
+                        except Exception:                   # noqa: BLE001
+                            pass
                     gq2 = self.ph.leave(
                         task_id, "guide", "questions",
                         {"questions": retry_qs[:20], "round": round_no,
@@ -496,6 +506,31 @@ class WorkflowEngine:
             rep = audit_res.get("report") or {}
             au = audit_res.get("usage") or {}
             verdict = rep.get("verdict") or "rework"
+
+            # ★ 确定性闸门：模型的 pass 不能覆盖机器的红。
+            #   实测踩到：cite.ok=False（引用率 0.23）、计算器 0 次但 19 个带单位数字，
+            #   checker 仍报 pass ⇒ 文档带编造数字发布。这里把机器判据提到模型判据之上。
+            hard: List[str] = []
+            cite_res = guide_res.get("cite") or {}
+            if cite_res.get("ok") is False:
+                hard.append("引用闸门未过（比例 %s）" % cite_res.get("ratio"))
+            calc_res = guide_res.get("calc") or {}
+            if not (calc_res.get("executed") or []) and re.search(
+                    r"\d+(?:\.\d+)?\s*(?:mA|A|V|Ω|ohm|mil|mm|℃|uF|nF)", md or ""):
+                hard.append("正文有带单位数字但计算器 0 次（数字可能是编的）")
+            if hard:
+                verdict = "rework"          # 机器判据优先，不许模型放水
+                rep = dict(rep)
+                rep["verdict"] = "rework"
+                rep["hard_gate"] = hard
+                issues = list(rep.get("issues") or [])
+                issues.insert(0, {"severity": "high", "where": "确定性判据",
+                                  "what": "；".join(hard),
+                                  "fix": "补齐来源与计算器调用后重出稿"})
+                rep["issues"] = issues
+                stages.append({"stage": "确定性闸门否决模型 pass", "ok": False,
+                               "ms": 0, "why": hard})
+
             roles["checker"] = _role(
                 "done", "终审 %s：%d 条意见" %
                 (verdict, len(rep.get("issues") or [])),
