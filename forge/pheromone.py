@@ -51,8 +51,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-ROOT = Path(os.environ.get("FORGE_MEMORY_DIR")
-            or (Path(__file__).resolve().parents[1] / ".forge_memory")) / "pheromone"
+from .paths import MEM_ROOT
+ROOT = MEM_ROOT / "pheromone"
 
 ROLES = ("guide", "executor", "checker", "optimizer")
 

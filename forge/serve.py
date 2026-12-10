@@ -54,8 +54,9 @@ def _env(name: str) -> str:
         return ""
 
 
-ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "web"
+from .paths import MEM_ROOT, WEB_DIR           # noqa: E402
+ROOT = WEB_DIR.parent
+WEB = WEB_DIR
 
 # S1 槽位（与 web 侧暂有重复 —— 已登记为技术债，下一步用 /api/slots 下发统一）
 SLOTS = [
@@ -1586,8 +1587,12 @@ def calc_fill(md: str) -> tuple:
     返回 (新文本, 成功明细, 失败明细)。
     """
     rows, bad, mismatches, warnings = [], [], [], []
-    def _coerce(param, raw: str):
-        v = raw.strip().strip('"\'')
+    def _coerce(param, raw):
+        # ★ 别名换算会把值变成 float —— 这里必须两种都吃
+        if isinstance(raw, (int, float)):
+            f = float(raw)
+            return int(f) if "int" in str(param.annotation) else f
+        v = str(raw).strip().strip('"\'')
         ann = str(param.annotation)
         if "bool" in ann:
             return v.lower() in ("1", "true", "yes", "y", "是", "内部")
@@ -1596,6 +1601,26 @@ def calc_fill(md: str) -> tuple:
             f = float(m.group(0))
             return int(f) if "int" in ann else f
         return float(v)
+
+    # 电流名字混用的自动换算（统一量纲后仍要接住旧习惯）
+    UNIT_ALIAS = {"_a": ("_ma", 1000.0, "A→mA"), "_ma": ("_a", 0.001, "mA→A")}
+
+    def _try_unit_alias(params, k: str, v):
+        kl = k.strip().lower()
+        for suf, (other, factor, label) in UNIT_ALIAS.items():
+            if not kl.endswith(suf):
+                continue
+            cand = kl[:-len(suf)] + other
+            for p in params:
+                if p.name.lower() == cand:
+                    try:
+                        fv = float(str(v).strip())
+                    except Exception:                     # noqa: BLE001
+                        return None
+                    warnings.append({"calc": "", "why": "参数 %s=%s 已按 %s 自动换算成 %s=%s"
+                                     % (k, v, label, p.name, fv * factor)})
+                    return p.name, fv * factor
+        return None
 
     def _resolve(params, k: str):
         """把模型写的参数名对到签名参数上：精确 → 前缀 → 包含 → 别名表。"""
@@ -1649,6 +1674,10 @@ def calc_fill(md: str) -> tuple:
             if not k:
                 continue
             target = _resolve(params, k)
+            if target is None:
+                alias = _try_unit_alias(params, k, v)
+                if alias:
+                    target, v = alias
             if target is None:
                 pending.append((k, v))
                 continue

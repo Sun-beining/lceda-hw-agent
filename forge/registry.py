@@ -40,8 +40,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-ROOT = Path(os.environ.get("FORGE_MEMORY_DIR")
-            or (Path(__file__).resolve().parents[1] / ".forge_memory"))
+from .paths import MEM_ROOT
+ROOT = MEM_ROOT
 REG_FILE = ROOT / "registry.json"
 
 ROLES = ("guide", "executor", "checker", "optimizer")

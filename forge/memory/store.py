@@ -26,8 +26,8 @@ from typing import Any, Dict, List, Optional
 
 import os
 
-ROOT = Path(os.environ.get("FORGE_MEMORY_DIR")
-            or (Path(__file__).resolve().parents[2] / ".forge_memory"))
+from ..paths import MEM_ROOT
+ROOT = MEM_ROOT
 ROLES = ("guide", "executor", "checker", "optimizer")
 
 

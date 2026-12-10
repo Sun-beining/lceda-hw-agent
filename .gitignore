@@ -18,3 +18,9 @@ tmp/
 
 # 角色记忆（私有数据，别提交）
 .forge_memory/
+
+# 打包产物与本地数据
+build/
+dist/
+*.spec
+tmp_ls/

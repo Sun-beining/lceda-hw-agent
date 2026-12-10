@@ -42,16 +42,16 @@ def close(got, want, tol=0.01):
 print("=" * 66)
 print("  [1] 计算器（对黄金值）")
 print("=" * 66)
-r = basic.trace_width_ipc2221(1.0, 10.0, 1.0, False)
-ok("1A/10°C/1oz 外层 ≈ 0.300mm", close(r["value"], 0.300, 0.02), r["value"])
-r2 = basic.trace_width_ipc2221(1.0, 10.0, 1.0, True)
+r = basic.trace_width_ipc2221(1000.0, 10.0, 1.0, False)   # 1000mA = 1A
+ok("1A(1000mA)/10°C/1oz 外层 ≈ 0.300mm", close(r["value"], 0.300, 0.02), r["value"])
+r2 = basic.trace_width_ipc2221(1000.0, 10.0, 1.0, True)
 ok("内层约为外层的 2~3 倍", 2.0 <= r2["value"] / r["value"] <= 3.0, r2["value"])
 r3 = basic.microstrip_z0(0.30, 0.20, 0.035, 4.3)
 ok("微带 0.30/0.20/4.3 ≈ 53.5Ω", close(r3["value"], 53.5, 0.02), r3["value"])
 r4 = basic.stripline_z0(0.20, 0.40, 0.035, 4.3)
 ok("带状 0.20/0.40/4.3 ≈ 39.3Ω", close(r4["value"], 39.3, 0.03), r4["value"])
-r5 = basic.voltage_drop_mv(1.0, 50.0, 0.30, 1.0)
-ok("1A/50mm/0.30mm 压降 ≈ 82mV", close(r5["value"], 81.9, 0.02), r5["value"])
+r5 = basic.voltage_drop_mv(1000.0, 50.0, 0.30, 1.0)   # 1000mA = 1A
+ok("1A(1000mA)/50mm/0.30mm 压降 ≈ 82mV", close(r5["value"], 81.9, 0.02), r5["value"])
 r6 = basic.i2c_rise_time_ns(4700, 100)
 ok("I²C 4.7k+100pF ≈ 398ns", close(r6["value"], 398.2, 0.02), r6["value"])
 ok("→ 超 400kHz 的 300ns 限值", r6["value"] > 300, r6["value"])
@@ -879,6 +879,37 @@ ok("阻抗不在 20~200Ω 时告警", any("20~200" in x["why"] for x in _warn_z)
 _cat = sv._calc_catalog()
 ok("计算器清单带参数名", any("ldo_junction_temp(" in l for l in _cat))
 ok("参数名里带单位后缀", any("iout_ma" in l for l in _cat))
+
+
+print()
+print("=" * 66)
+print("  [28] 计算器量纲统一：电流一律 mA")
+print("=" * 66)
+import inspect as _ins2
+_cur = {}
+for _n, _f in basic.ALL.items():
+    _ps = [x for x in _ins2.signature(_f).parameters if x.endswith(("_a", "_ma"))]
+    if _ps:
+        _cur[_n] = _ps
+ok("所有计算器的电流参数都用 _ma（没有混用 _a）",
+   all(all(x.endswith("_ma") for x in ps) for ps in _cur.values()), _cur)
+ok("电流类计算器至少 8 支", len(_cur) >= 8, len(_cur))
+
+# 旧名字 current_a 自动换算成 current_ma（×1000），且不许静默
+_o_a, _r_a, _b_a, _m_a, _w_a = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(current_a=0.3)]")
+_o_m, _r_m, _b_m, _m_m, _w_m = sv.calc_fill("线宽 [CALC:trace_width_ipc2221(current_ma=300)]")
+ok("current_a=0.3 与 current_ma=300 算出同一个值",
+   _r_a and _r_m and abs(_r_a[0]["value"] - _r_m[0]["value"]) < 1e-9,
+   (_r_a[0]["value"] if _r_a else None, _r_m[0]["value"] if _r_m else None))
+ok("自动换算必须留痕（不许静默）",
+   any("A→mA" in x["why"] for x in _w_a), str(_w_a)[:120])
+ok("新写法不产生换算提示", _w_m == [], str(_w_m)[:60])
+# 压降同理
+_o_v1, _r_v1, _, _, _ = sv.calc_fill("压降 [CALC:voltage_drop_mv(current_a=1, length_mm=50, width_mm=0.3)]")
+_o_v2, _r_v2, _, _, _ = sv.calc_fill("压降 [CALC:voltage_drop_mv(current_ma=1000, length_mm=50, width_mm=0.3)]")
+ok("压降：current_a=1 与 current_ma=1000 一致",
+   abs(_r_v1[0]["value"] - _r_v2[0]["value"]) < 1e-9,
+   (_r_v1[0]["value"], _r_v2[0]["value"]))
 
 print()
 print("=" * 66)

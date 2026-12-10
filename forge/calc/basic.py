@@ -28,15 +28,19 @@ def _ret(value, unit, formula, inputs, assumptions, source) -> Dict[str, Any]:
             "inputs": inputs, "assumptions": assumptions, "source": source}
 
 
-def trace_width_ipc2221(current_a: float, delta_t_c: float = 10.0,
+def trace_width_ipc2221(current_ma: float, delta_t_c: float = 10.0,
                         copper_oz: float = 1.0, internal: bool = False) -> Dict[str, Any]:
-    """IPC-2221 图表法反解线宽。I = k·ΔT^0.44·A^0.725（A 单位 mil²）。"""
+    """IPC-2221 图表法反解线宽。I = k·ΔT^0.44·A^0.725（A 单位 mil²）。
+
+    ★ 2026-12-10 统一量纲：**电流一律 mA**（原来这里用 A、别处用 mA，模型传错就错 1000 倍）。
+    """
+    current_a = current_ma / 1000.0
     k = 0.024 if internal else 0.048
     area_mil2 = (current_a / (k * delta_t_c ** 0.44)) ** (1.0 / 0.725)
     t_mil = copper_oz * OZ_MIL
     w_mil = area_mil2 / t_mil
     return _ret(w_mil * MIL_MM, "mm", "I = k·ΔT^0.44·A^0.725 (A=mil²) → w = A / t",
-                {"current_a": current_a, "delta_t_c": delta_t_c,
+                {"current_ma": current_ma, "delta_t_c": delta_t_c,
                  "copper_oz": copper_oz, "internal": internal},
                 ["自然对流、单根走线", "不适用于大面积铺铜或强制风冷", "IPC 曲线本身有 ±10% 工程裕度"],
                 "IPC-2221B 6.2")
@@ -71,13 +75,14 @@ def diff_pair_note(er: float = 4.3) -> Dict[str, Any]:
                 "Bogatin, Signal and Power Integrity - Simplified")
 
 
-def voltage_drop_mv(current_a: float, length_mm: float, width_mm: float,
+def voltage_drop_mv(current_ma: float, length_mm: float, width_mm: float,
                     copper_oz: float = 1.0) -> Dict[str, Any]:
-    """走线直流压降。R = ρL/A。"""
+    """走线直流压降。R = ρL/A。★ 电流统一 mA。"""
+    current_a = current_ma / 1000.0
     area_m2 = (width_mm * 1e-3) * (copper_oz * 35e-6)
     r = RHO_CU * (length_mm * 1e-3) / area_m2
     return _ret(current_a * r * 1000, "mV", "V = I·R, R = ρL/(w·t)",
-                {"current_a": current_a, "length_mm": length_mm,
+                {"current_ma": current_ma, "length_mm": length_mm,
                  "width_mm": width_mm, "copper_oz": copper_oz},
                 ["20°C 直流", "忽略过孔与焊点电阻", "不含交流趋肤效应"],
                 "IPC-2152 / 通用公式")
