@@ -190,6 +190,36 @@
     color:var(--ink-2);padding:0}
   .icobtn:hover{border-color:var(--accent);color:var(--accent-ink)}
   .icobtn.on{background:var(--accent-2);border-color:var(--accent);color:var(--accent-ink)}
+  /* 权限按钮 + popover（照 WorkBuddy 那个样式） */
+  .permbtn{display:flex;align-items:center;gap:5px;border:1px solid #cfeae5;background:#eef7f5;
+    color:var(--accent-ink);border-radius:999px;padding:4px 10px;font:inherit;font-size:11.5px;
+    cursor:pointer;white-space:nowrap}
+  .permbtn:hover{border-color:var(--accent)}
+  .permbtn.warn{background:#fff6e6;border-color:#f0c583;color:#8a5a00}
+  .permbtn #permIco{font-size:12px}
+  .pop{position:absolute;bottom:64px;left:14px;z-index:30;width:270px;background:#fff;
+    border:1px solid var(--line-strong);border-radius:12px;
+    box-shadow:0 10px 30px rgba(10,60,58,.18);padding:12px 14px}
+  .pop[hidden]{display:none}
+  .pop .pop-t{margin:0 0 10px;font-size:12px;line-height:1.65;color:var(--ink-2)}
+  .pop .pop-t b{color:var(--ink)}
+  .pop-row{display:flex;align-items:center;gap:8px;padding:7px 0;
+    border-top:1px solid var(--line);font-size:12.5px;color:var(--ink)}
+  .pop-row.sub{padding:5px 0 5px 12px;font-size:11.5px;color:var(--muted)}
+  .pop-row span:first-child{flex:1}
+  /* 开关 */
+  .sw{position:relative;display:inline-block;width:38px;height:20px;flex:0 0 38px}
+  .sw.sm{width:32px;height:17px;flex:0 0 32px}
+  .sw input{position:absolute;opacity:0;width:0;height:0}
+  .sw i{position:absolute;inset:0;background:#d9e2e4;border-radius:999px;
+    transition:background .15s;cursor:pointer}
+  .sw i:before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;
+    background:#fff;border-radius:50%;transition:transform .15s}
+  .sw.sm i:before{width:13px;height:13px}
+  .sw input:checked + i{background:#c0392b}
+  .sw input:checked + i:before{transform:translateX(18px)}
+  .sw.sm input:checked + i:before{transform:translateX(15px)}
+  .sw.sm input:checked + i{background:var(--accent)}
   .rolesel{border:1px solid var(--line-strong);border-radius:8px;padding:4px 8px;
     font-size:12.5px;background:#fff;color:var(--ink);cursor:pointer;max-width:112px}
   .rolesel:focus{outline:none;border-color:var(--accent)}
@@ -432,6 +462,9 @@
           <button class="icobtn" id="btnTools" title="工具 / Skill / MCP（按角色授权）">⚙</button>
           <button class="icobtn" id="btnPh" title="信息素板：四个模型靠这个交接">🐜</button>
           <button class="icobtn" id="btnKey" title="我的 API Key（用自己的模型，记自己的 token）">🔑</button>
+          <button class="permbtn" id="permBtn" title="本地操作权限">
+            <span id="permIco">⚠</span><span id="permTxt">允许完全访问</span>
+          </button>
           <div class="grow"></div>
           <select id="model" title="用哪个大模型"></select>
           <button class="send" id="send">发送</button>
@@ -439,6 +472,22 @@
         <div class="attachlist" id="attachList"></div>
         <input type="file" id="filePick" multiple style="display:none">
         <div id="panelBox"></div>
+        <div class="pop" id="permPop" hidden>
+          <p class="pop-t">当前权限为<b id="permMode">允许完全访问</b>，<br>
+            请注意数据安全，建议执行可信任的任务。</p>
+          <div class="pop-row">
+            <span>允许完全访问</span>
+            <label class="sw"><input type="checkbox" id="permAll"><i></i></label>
+          </div>
+          <div class="pop-row sub">
+            <span>读写本地文件</span>
+            <label class="sw sm"><input type="checkbox" id="permFs"><i></i></label>
+          </div>
+          <div class="pop-row sub">
+            <span>执行本地命令</span>
+            <label class="sw sm"><input type="checkbox" id="permSh"><i></i></label>
+          </div>
+        </div>
       </div>
   </main>
 
@@ -1143,13 +1192,23 @@ if (document.addEventListener) {
   });
   const nb = document.getElementById("btnNew");
   if (nb) nb.onclick = () => renderPanel("tasks");   // 新建任务：先起名 + 选工作空间
+  // ★ 记住上次打开的任务：刷新后直接回到那个任务，别每次都空着
+  //   注意：这里在 `let CUR_TASK` 声明之前执行（IIFE），所以延后一拍
+  setTimeout(() => {
+    try {
+      const last = localStorage.getItem("forge_last_task") || "";
+      if (last) { CUR_TASK = last; loadHist(); renderHist(); pollPending(); }
+    } catch (e) {}
+  }, 0);
   loadTasks();
   setInterval(loadTasks, 30000);
   setInterval(pollPending, 20000);
 
-  // 调试/书签入口：地址带 #tools / #keys / #tasks 就直接打开对应界面
+  // 调试/书签入口：#tools / #keys / #tasks / #log，或 #task=<任务号> 直接切过去
   const h = (location.hash || "").replace("#", "");
-  if (["tools", "keys", "tasks", "log"].indexOf(h) >= 0) {
+  if (h.indexOf("task=") === 0) {
+    setTimeout(() => switchTask(decodeURIComponent(h.slice(5))), 400);
+  } else if (["tools", "keys", "tasks", "log"].indexOf(h) >= 0) {
     setTimeout(() => renderPanel(h), 500);
   }
 })();
@@ -1291,7 +1350,7 @@ const SERVED = location.protocol.indexOf("http") === 0;
 let LAST_MD = "";
 let LAST_REQ = "", LAST_SLOTS = {}, LAST_MODEL = "";
 let ROLE_INFO = {}, ATTACH = [], CUR_TASK = "";
-let MODEL_INFO = {}, PV_INFO = {};   // 模型/厂商详情（BYOK 分组用；不挂 window，方便单测）
+let MODEL_INFO = {}, PV_INFO = {}, SKIP_ROUTE = false;   // 模型/厂商详情（BYOK 分组用；不挂 window，方便单测）
 
 /* ══ BYOK：用户自带的 key，只存浏览器，服务端不落盘 ══ */
 const KEY_STORE = "forge_keys_v1";
@@ -1666,6 +1725,65 @@ async function renderTools(box) {
 }
 
 /* 任务板：这是"切换另一个界面"，不是弹窗 */
+/* ══ 本地操作权限：底部一个按钮 + popover（照 WorkBuddy 那个样式） ══ */
+let PERMS = { local_fs: false, shell: false };
+function paintPerms() {
+  const btn = document.getElementById("permBtn");
+  const ico = document.getElementById("permIco");
+  const txt = document.getElementById("permTxt");
+  const mode = document.getElementById("permMode");
+  const all = document.getElementById("permAll");
+  const fs = document.getElementById("permFs");
+  const sh = document.getElementById("permSh");
+  const full = PERMS.local_fs && PERMS.shell;
+  if (fs) fs.checked = !!PERMS.local_fs;
+  if (sh) sh.checked = !!PERMS.shell;
+  if (all) all.checked = full;
+  if (ico) ico.textContent = full ? "✓" : "⚠";
+  if (txt) txt.textContent = full ? "允许完全访问" : "受限访问";
+  if (mode) mode.textContent = full ? "允许完全访问" : "受限访问（只能读、不能改）";
+  if (btn) btn.classList.toggle("warn", !full);
+}
+async function loadPerms() {
+  try {
+    PERMS = await (await fetch("/api/perms")).json();
+  } catch (e) { PERMS = { local_fs: false, shell: false }; }
+  paintPerms();
+}
+async function savePerms() {
+  try {
+    const r = await (await fetch("/api/perms", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(PERMS)
+    })).json();
+    if (r.perms) PERMS = r.perms;
+  } catch (e) {}
+  paintPerms();
+}
+(function wirePerms() {
+  const btn = document.getElementById("permBtn");
+  const pop = document.getElementById("permPop");
+  const all = document.getElementById("permAll");
+  const fs = document.getElementById("permFs");
+  const sh = document.getElementById("permSh");
+  if (!btn || !pop) return;
+  btn.onclick = (e) => { e.stopPropagation(); pop.hidden = !pop.hidden; };
+  if (all) all.onchange = async () => {
+    PERMS.local_fs = PERMS.shell = all.checked;
+    await savePerms();
+  };
+  if (fs) fs.onchange = async () => { PERMS.local_fs = fs.checked; await savePerms(); };
+  if (sh) sh.onchange = async () => { PERMS.shell = sh.checked; await savePerms(); };
+  if (document.addEventListener) {
+    document.addEventListener("click", (e) => {
+      if (pop.hidden) return;
+      if (e.target.closest && (e.target.closest("#permPop") || e.target.closest("#permBtn"))) return;
+      pop.hidden = true;
+    });
+  }
+  loadPerms();
+})();
+
 /* ══ 申请确认弹窗：模型想跟另一个模型直接对话，必须你点头 ══ */
 let ASKED = {};
 function showConfirm(x) {
@@ -1714,12 +1832,69 @@ async function pollPending() {
   if (!CUR_TASK) return;
   try {
     const d = await (await fetch("/api/log?task=" + encodeURIComponent(CUR_TASK))).json();
-    const pend = (d.pending || []).filter(x => x.kind === "consult" && !ASKED[x.id]);
-    if (!pend.length) return;
-    const x = pend[0];
+    const all = (d.pending || []).filter(x => !ASKED[x.id]);
+    if (!all.length) return;
+    // 先处理"要你拍板"的，再处理"要你批准对话"的
+    const ask = all.find(x => x.kind === "ask_user");
+    const x = ask || all.find(y => y.kind === "consult");
+    if (!x) return;
     ASKED[x.id] = 1;
-    showConfirm(x);
+    if (x.kind === "ask_user") showAskCard(x);
+    else showConfirm(x);
   } catch (e) {}
+}
+
+/* ══ 干活中途要你拍板：弹卡片，答完 agent 继续 ══ */
+function showAskCard(x) {
+  const m = document.getElementById("confirm");
+  const b = document.getElementById("confirmBody");
+  if (!m || !b) return;
+  const LAB = { guide: "指导模型", executor: "执行模型",
+                checker: "检查模型", optimizer: "优化模型" };
+  const q = x.question || x.summary || "";
+  const opts = x.options || [];
+  b.innerHTML = `
+    <p style="margin:0 0 6px">
+      <b>${esc(LAB[x.from] || x.from)}</b> 干活到一半，需要你拍板：
+    </p>
+    <div class="pcard"><div class="pb" style="font-size:13.5px">${esc(q)}</div></div>
+    ${opts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
+      ${opts.map(o => `<button class="mini" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}
+    </div>` : ""}
+    <div style="display:flex;gap:6px;margin-top:8px">
+      <input type="text" id="askText" placeholder="或者自己写答案…" style="flex:1"
+             ${opts.length ? "" : "autofocus"}>
+      <button class="mini" id="askSend">提交</button>
+    </div>
+    <p class="hint" style="margin:6px 0 0">提交后 agent 会接着往下干，不用你重新说一遍需求。</p>`;
+  document.querySelector(".modal-h b").textContent = "需要你拍板";
+  m.hidden = false;
+  const inp = b.querySelector("#askText");
+  const close = () => { m.hidden = true; document.querySelector(".modal-h b").textContent = "模型申请跟你确认"; };
+  const submit = async (text) => {
+    const t = (text || "").trim();
+    if (!t) { inp.focus(); return; }
+    const btn = b.querySelector("#askSend");
+    if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
+    await fetch("/api/pheromone/answer", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task: CUR_TASK, id: x.id, text: t })
+    });
+    close();
+    // ★ 答完接着干：带 skip_route，别再判一次意图
+    SKIP_ROUTE = true;
+    try {
+      await generate("关于「" + q + "」，我的回答是：" + t, { skipRoute: true });
+    } finally {
+      SKIP_ROUTE = false;
+    }
+  };
+  b.querySelectorAll("[data-opt]").forEach(o => o.onclick = () => submit(o.dataset.opt));
+  b.querySelector("#askSend").onclick = () => submit(inp.value);
+  if (inp) inp.onkeydown = (e) => { if (e.key === "Enter") submit(inp.value); };
+  const c2 = document.getElementById("confirmClose2");
+  if (c2) c2.onclick = close;
+  setTimeout(() => { if (inp && !opts.length) inp.focus(); }, 60);
 }
 
 /* ══ 任务弹窗：列表 + 新建（含工作空间） ══ */
@@ -1821,6 +1996,7 @@ async function renderTasks(box) {
 /* 切换任务：换对话、换产物（各自独立的 localStorage 分区） */
 function switchTask(id) {
   CUR_TASK = id || "";
+  try { localStorage.setItem("forge_last_task", CUR_TASK); } catch (e) {}
   loadHist();
   msgs.innerHTML = "";
   if (WELCOME_HTML) msgs.insertAdjacentHTML("beforeend", WELCOME_HTML);
@@ -1842,6 +2018,7 @@ function switchTask(id) {
   restoreAsk();
   closeModal();
   loadTasks();
+  pollPending();          // ★ 切到这个任务就立刻看有没有等你拍板的事，别等 20 秒
   const inp = document.getElementById("input");
   if (inp) inp.focus();
 }
@@ -1994,6 +2171,7 @@ async function apiAsk(message, slots, model, round) {
     body: JSON.stringify(withConn({
       message, slots: slots || {}, model: model || "", task: CUR_TASK,
       awaiting: !!document.querySelector(".ask"),
+      skip_route: SKIP_ROUTE,
       round: round || 1,
       thinking: !!(document.getElementById("think") || {}).checked
     }))
@@ -2124,6 +2302,7 @@ function noteTask(d) {
   if (d && d.task_id) {
     const changed = d.task_id !== CUR_TASK;
     CUR_TASK = d.task_id;
+    try { localStorage.setItem("forge_last_task", CUR_TASK); } catch (e) {}
     if (changed) loadTasks();
   }
 }
@@ -2282,7 +2461,8 @@ function showDoc(d, bubble) {
   }
 }
 
-async function generate(req) {
+async function generate(req, opts) {
+  opts = opts || {};
   hideTaskView();          // 回到对话：任务界面只是"看一眼板子"，不是工作区
   closeModal();
   // ★ 附件内容并进请求；并进后清空，避免下一轮重复带上

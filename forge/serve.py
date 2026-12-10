@@ -318,6 +318,30 @@ def set_perms(local_fs=None, shell=None) -> Dict[str, Any]:
     return {"ok": True, "perms": dict(PERMS)}
 
 
+# ★ 模型主动"停下来问用户"的通道（用户 2026-12-10 要求）
+#   写 〔问用户：问题｜选项1｜选项2〕 → 后端变成一张卡片弹给用户，答完继续
+USER_ASK_RE = re.compile(r"〔问用户[:：]\s*([^〕]{2,400})〕")
+
+
+def _leave_user_asks(task_id: str, role: str, md: str) -> int:
+    """扫正文里的 〔问用户：…〕，转成待答卡片。返回条数。"""
+    if not task_id:
+        return 0
+    n = 0
+    for m in USER_ASK_RE.finditer(md or ""):
+        body = m.group(1)
+        parts = [p.strip() for p in re.split(r"[｜|]", body) if p.strip()]
+        if not parts:
+            continue
+        q, opts = parts[0], parts[1:6]
+        try:
+            pheromone.ask_user(task_id, role, q, opts, why="模型在干活中途需要用户拍板")
+            n += 1
+        except Exception:                                 # noqa: BLE001
+            pass
+    return n
+
+
 def log_for(task_id: str) -> Dict[str, Any]:
     """某个任务的**工作日志**：四个角色各一条概括 + 可展开的详情。
 
@@ -362,8 +386,12 @@ def log_for(task_id: str) -> Dict[str, Any]:
         })
     return {"task_id": task_id, "meta": pheromone.meta(task_id), "roles": roles,
             "pending": [{"id": x["id"], "from": x["from"], "to": x["to"],
-                         "kind": x["kind"], "summary": x["summary"]}
-                        for x in items if x["status"] == "pending"]}
+                         "kind": x["kind"], "summary": x["summary"],
+                         "question": (x.get("payload") or {}).get("question", ""),
+                         "options": (x.get("payload") or {}).get("options", []),
+                         "why": (x.get("payload") or {}).get("why", "")}
+                        for x in items
+                        if x["status"] == "pending" and not x.get("resolved")]}
 
 
 ROUTE_SYSTEM = """你是这个硬件设计 agent 的「前台」。判断用户这句话属于哪一类，只输出 JSON。
@@ -1744,6 +1772,9 @@ def _system_prompt() -> str:
         "     后端会把它判为「挂了名头但没算」，比心算还糟（看着合规）。\n"
         "  ✓ 要写就写 `单次电荷量 [CALC:charge_mAh(current_ma=150, seconds=30)]`，数字由计算器给。\n"
         "  参数名不必背签名，但**顺序要对**：写不准时后端按位置回填。\n\n"
+        "★★ 干活中途必须让用户拍板时，**不要替他假设答案**，写：\n"
+        "    〔问用户：散热方案选哪个｜加铜皮｜换封装｜降额运行〕\n"
+        "  后端会把它变成一张卡片弹给用户，用户答完你再继续。\n\n"
         "可用计算器（名字 + 公式 + 前提）：\n" + "\n".join(calcs)
     )
 
@@ -2126,6 +2157,10 @@ def ask(message: str, slots: Dict[str, str], model: str = "",
             cite_ok=c.ok, model=used, task_id=task_id, role="guide",
             headline="出稿 %d 字 · 引用 %d%% · 计算器 %d 次"
                      % (len(md), round((c.ratio or 0) * 100), len(calc_rows)))
+    # ★ 模型主动要用户拍板 → 变成待答卡片（前端会弹出来）
+    _n_ask = _leave_user_asks(task_id, "guide", md)
+    if _n_ask:
+        stages.append(_stage("等你回答（%d 个问题）" % _n_ask, time.time(), n=_n_ask))
     # ★ 交接：按契约留下 spec + decision（下游只读这些，不读我的思考过程）
     _left = _leave_guide_traces(task_id, message, slots, md)
     if _left and "spec" in _left:
@@ -2281,6 +2316,8 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/audit", "/api/optimize",
                          "/api/tools/draft", "/api/tools/install", "/api/cycle",
                          "/api/pheromone/approve", "/api/pheromone/consult",
+                   "/api/pheromone/answer",
+                         "/api/pheromone/answer",
                          "/api/pheromone/reply", "/api/pheromone/revoke",
                          "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
                          "/api/tasks/open", "/api/pickfolder", "/api/perms", "/api/pickfolder",
@@ -2304,6 +2341,7 @@ class Handler(BaseHTTPRequestHandler):
         # optimize 不需要用户消息（它看的是运行数据）；其余接口必须有
         _NO_MSG = ("/api/optimize", "/api/pref", "/api/tools/draft", "/api/tools/install",
                    "/api/pheromone/approve", "/api/pheromone/consult",
+                   "/api/pheromone/answer",
                    "/api/pheromone/reply", "/api/pheromone/revoke",
                    "/api/tasks/new", "/api/tasks/workspace", "/api/tasks/del",
                    "/api/tasks/open", "/api/pickfolder", "/api/perms",
@@ -2395,6 +2433,11 @@ class Handler(BaseHTTPRequestHandler):
                         body.get("why") or ""))
                 except Exception as e:                    # noqa: BLE001
                     self._json({"ok": False, "error": str(e)[:150]}, 400)
+                return
+            if route == "/api/pheromone/answer":
+                self._json(pheromone.answer(body.get("task") or "",
+                                            body.get("id") or "",
+                                            body.get("text") or ""))
                 return
             if route == "/api/pheromone/reply":
                 self._json(pheromone.reply(body.get("task") or "",

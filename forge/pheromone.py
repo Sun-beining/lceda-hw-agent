@@ -96,6 +96,8 @@ KIND_DOC = {
     "verdict": "审查结论：pass/rework + 缺陷清单（定位到原文 + 处方）",
     "lesson": "经验：症状 → 根因 → 改法 → 适用条件",
     "tool_gap": "缺工具：名字｜公式｜参数｜为什么要",
+    "ask_user": "**要用户拍板**：弹卡片给用户，答完才继续（不是问下游）",
+    "user_input": "用户对 ask_user 的回答（下游可直接用）",
     "consult": "跨角色提问（**须用户批准**，未批准前对方看不到）",
     "consult_reply": "对上一条 consult 的回答",
 }
@@ -322,6 +324,12 @@ def digest(task_id: str, for_role: str, limit: int = 8) -> str:
             lines.append("  " + json.dumps(it["payload"], ensure_ascii=False)[:600])
         if it["confidence"] < 0.7:
             lines.append("  ⚠ 可信度低：你必须自己复核，不许直接采信")
+    # 待用户回答的问题：告诉模型"有东西在等用户"，别重复问
+    asks = pending_of(task_id, "ask_user")
+    if asks:
+        lines += ["", "【有 %d 个问题在等用户回答（别再重复问）】" % len(asks)]
+        for x in asks:
+            lines.append("· %s：%s" % (x["from"], x["summary"][:80]))
     # 待批准的咨询请求：只提示"有请求"，不给内容（没批准就不许看）
     pend = [x for x in _load(task_id)
             if x["kind"] == "consult" and x["to"] == for_role and x["status"] == "pending"]
@@ -343,6 +351,52 @@ def consult(task_id: str, from_role: str, to_role: str, question: str,
     return leave(task_id, from_role, "consult",
                  {"question": question[:600], "why": why[:300]},
                  summary=question[:120], needs_approval=True, to_role=to_role)
+
+
+def ask_user(task_id: str, from_role: str, question: str,
+             options: Optional[List[str]] = None,
+             why: str = "") -> Dict[str, Any]:
+    """**干活中途要用户拍板** —— 弹一张卡给用户，答完继续。
+
+    用户要求（2026-12-10）：「agent 干活的时候需要用户回答问题或者做什么操作的时候
+    可以直接弹出来卡片让用户去回答和操作，等用户处理完了，把内容输回去，agent 继续处理任务。」
+    """
+    if from_role not in ROLES:
+        raise ValueError("未知角色：%s" % from_role)
+    return leave(task_id, from_role, "ask_user",
+                 {"question": question[:600], "options": (options or [])[:6],
+                  "why": why[:300]},
+                 summary=question[:120], needs_approval=True)
+
+
+def answer(task_id: str, pid: str, text: str) -> Dict[str, Any]:
+    """用户答完了。写一条 user_input，并把原问题标成已解决。"""
+    items = _load(task_id)
+    src = next((x for x in items if x["id"] == pid), None)
+    if not src:
+        return {"ok": False, "error": "没找到这个问题：%s" % pid}
+    if src["kind"] not in ("ask_user", "consult"):
+        return {"ok": False, "error": "这不是要用户回答的条目：%s" % src["kind"]}
+    src["resolved"] = round(time.time(), 2)
+    src["status"] = "active"          # 从 pending 转正（内容已交付给用户看过）
+    _save(task_id, items)
+    it = leave(task_id, "user", "user_input",
+               {"answer": str(text)[:1200], "to_ask": pid,
+                "question": (src.get("payload") or {}).get("question", "")},
+               summary=("用户答：" + str(text)[:80]), deps=[pid], confidence=1.0)
+    return {"ok": True, "id": it["id"], "answered": pid}
+
+
+def pending_of(task_id: str, kind: str = "") -> List[Dict[str, Any]]:
+    """还没被处理的待批/待答条目。"""
+    out = []
+    for x in _load(task_id):
+        if x["status"] != "pending" or x.get("resolved"):
+            continue
+        if kind and x["kind"] != kind:
+            continue
+        out.append(x)
+    return out
 
 
 def approve(task_id: str, pid: str, ok: bool = True) -> Dict[str, Any]:

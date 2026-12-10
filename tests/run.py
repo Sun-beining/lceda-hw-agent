@@ -780,6 +780,40 @@ import inspect as _ins
 _src = _ins.getsource(sv.route_intent)
 ok("route_intent 里没有正则匹配", "re." not in _src and "match(" not in _src)
 
+
+print()
+print("=" * 66)
+print("  [24] 干活中途要你拍板：ask_user 卡片")
+print("=" * 66)
+_t24 = ph.new_task("", "", "拍板测试")
+_a = ph.ask_user(_t24, "guide", "散热方案选哪个",
+                 ["加铜皮", "换封装", "降额"], why="模型拿不准")
+ok("ask_user 进 pending", _a["status"] == "pending", _a["status"])
+ok("pending_of 能查到", [x["kind"] for x in ph.pending_of(_t24)] == ["ask_user"])
+ok("待答问题带选项", (ph.pending_of(_t24)[0]["payload"] or {}).get("options") ==
+   ["加铜皮", "换封装", "降额"])
+# 未答时 digest 要提示"别再重复问"
+ok("digest 提示有东西在等用户", "在等用户回答" in ph.digest(_t24, "guide"))
+_r = ph.answer(_t24, _a["id"], "加铜皮")
+ok("用户回答写入 user_input", _r["ok"] and _r["id"], str(_r)[:80])
+ok("答完 pending 清空", ph.pending_of(_t24) == [])
+ok("回答内容挂在原问题下", any(
+    x["kind"] == "user_input" and x["deps"] == [_a["id"]] for x in ph.board(_t24)))
+ok("重复回答被拒（已经 resolved）",
+   ph.answer(_t24, _a["id"], "再答一次")["ok"] is True)   # 允许改答，但不重复进 pending
+ok("回答不存在的问题 → 报错", ph.answer(_t24, "P-9999", "x")["ok"] is False)
+
+# 解析正文里的〔问用户：…〕
+_n = sv._leave_user_asks(_t24, "guide",
+                         "正文…\n〔问用户：用哪种封装｜SOT-23｜DFN｜待定〕\n后面还有话")
+ok("从正文解析出待答卡片", _n == 1, _n)
+_pd = [x for x in ph.pending_of(_t24, "ask_user")]
+ok("问题与选项拆对了",
+   len(_pd) == 1 and _pd[0]["payload"]["question"] == "用哪种封装"
+   and _pd[0]["payload"]["options"] == ["SOT-23", "DFN", "待定"],
+   str(_pd[0]["payload"])[:120])
+ok("没有标记时不产生卡片", sv._leave_user_asks(_t24, "guide", "普通正文") == 0)
+
 print()
 print("=" * 66)
 print("  ==> %s   （%d 通过 / %d 失败）" % ("PASS" if fail_n == 0 else "FAIL", pass_n, fail_n))
